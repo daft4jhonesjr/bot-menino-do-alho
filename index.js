@@ -110,7 +110,7 @@ async function processarPdfRecebido(msg, buffer, nomeOriginal) {
         console.log(`🔎 Tipo identificado: ${tipoDoc}`);
 
         if (tipoDoc === 'DANFE') {
-            const dados = extrairDadosNF(text);
+            const dados = extrairDadosNF(text, nomeOriginal);
             let avisoDuplicado = "";
             const pastaNotas = './notas';
             const pastaOriginais = './notas/originais';
@@ -633,15 +633,62 @@ function extrairDanfeAssisSacolas(text) {
     return { numero, valor, emitente, destinatario };
 }
 
-// --- EXTRAÇÃO DE NOTA FISCAL (DANFE) - VERSÃO V5 (ALCANCE LONGO) ---
-function extrairDadosNF(text) {
+// --- EXTRAÇÃO DE NOTA FISCAL (DANFE) - VERSÃO V6 (CHAVE + VALOR ROBUSTO) ---
+function parseValorBR(str) {
+    if (!str) return 0;
+    return parseFloat(String(str).replace(/\./g, '').replace(',', '.')) || 0;
+}
+
+function primeiroValorMonetarioPositivo(trecho) {
+    if (!trecho) return null;
+    const matches = [...String(trecho).matchAll(/(\d{1,3}(?:\.\d{3})*,\d{2})/g)].map(m => m[1]);
+    return matches.find(v => parseValorBR(v) > 0) || null;
+}
+
+/** Busca o 1º valor monetário > 0 em até `janela` chars após o rótulo (pula 0,00 intermediários). */
+function valorAposRotulo(text, rotuloRegex, janela = 120) {
+    const m = text.match(rotuloRegex);
+    if (!m || m.index == null) return null;
+    const trecho = text.slice(m.index, m.index + m[0].length + janela);
+    const positivo = primeiroValorMonetarioPositivo(trecho);
+    if (positivo) return { valor: positivo, trecho };
+    // Fallback literal da regex do usuário (pode ser 0,00)
+    const literal = trecho.match(/(\d{1,3}(?:\.\d{3})*,\d{2})/);
+    if (literal) return { valor: literal[1], trecho };
+    return null;
+}
+
+function extrairChaveAcesso44(text) {
+    // Grupos de 4 dígitos (layout típico da chave impressa na DANFE)
+    const spaced = text.match(/(?:\d{4}\s*){11}/);
+    if (spaced) {
+        const digits = spaced[0].replace(/\s+/g, '');
+        if (digits.length >= 44) return digits.substring(0, 44);
+    }
+    // Sequência contínua / com espaços irregulares
+    const loose = text.match(/\d(?:[\d\s]{42,60})\d/);
+    if (loose) {
+        const digits = loose[0].replace(/\s+/g, '');
+        if (digits.length >= 44) return digits.substring(0, 44);
+    }
+    return '';
+}
+
+function normalizarNumeroNF(raw) {
+    if (raw == null) return '';
+    const limpo = String(raw).replace(/\D/g, '').replace(/^0+/, '');
+    if (!limpo || limpo === '0') return '';
+    return limpo;
+}
+
+function extrairDadosNF(text, nomeArquivo = '') {
     console.log("=== TEXTO BRUTO DO PDF (DANFE) ===");
     console.log(text);
     console.log("==================================");
 
     // ── ROTEAMENTO SEGURO: emitentes com extrator isolado ───────────────────────
     // Qualquer emitente listado aqui é desviado para sua função dedicada.
-    // Nenhuma lógica existente (PATY, DESTAK, MF, etc.) é tocada.
+    // Nenhuma lógica existente (DESTAK, MF, SOBERANA, etc.) é tocada.
     if (text.includes('54.502.793/0001-76') || text.toUpperCase().includes('L A DE ASSIS')) {
         return extrairDanfeAssisSacolas(text);
     }
@@ -649,59 +696,115 @@ function extrairDadosNF(text) {
 
     const lines = text.split(/\r\n|\n|\r/);
     let numero = 'SN';
+    let fonteNf = 'nenhuma';
     let valor = '0,00';
     let emitente = 'Desconhecido';
     let destinatario = 'Não identificado';
 
-    // 1. Número da NF
-    const matchNum = text.match(/N[º°o]\.?\s*(\d+)/i);
-    if (matchNum) {
-        numero = parseInt(matchNum[1], 10).toString();
+    // 1. Número da NF — cascata (chave → cabeçalho/canhoto → nome do arquivo)
+    // a) Via Chave de Acesso (44 dígitos) — índices 25..34 no padrão SEFAZ
+    const chaveAcesso = extrairChaveAcesso44(text);
+    if (chaveAcesso.length === 44) {
+        const nfChave = normalizarNumeroNF(chaveAcesso.substring(25, 34));
+        if (nfChave) {
+            numero = nfChave;
+            fonteNf = 'chave';
+        }
     }
 
-    // 2. Valor Total (O Caçador de DANFEs)
-    valor = "0,00";
-    let linhaValorTotal = '';
-    
-    // Tática A: Busca o valor que fica espremido antes da seção TRANSPORTADOR (Padrão REIS COMERCIO)
-    const matchTransportador = text.match(/(\d{1,3}(?:\.\d{3})*,\d{2})[\s\r\n]*(?:0,00[\s\r\n]*)*TRANSPORTADOR/i);
-    
-    // Tática B: Busca o valor que vem com a tag PARCELAS e o R$
-    const matchParcelas = text.match(/PARCELAS[\s\S]{1,50}?(?:R\$|R\s\$)\s*(\d{1,3}(?:\.\d{3})*,\d{2})/i);
+    // b) Via Cabeçalho / Canhoto (aceita quebras de linha)
+    if (numero === 'SN' || numero === '0') {
+        const matchCab = text.match(/(?:NF-?e|DANFE|N[º°o\.]\.?)\s*0*([0-9\.]{1,12})/i);
+        if (matchCab) {
+            const nfTexto = normalizarNumeroNF(matchCab[1]);
+            if (nfTexto) {
+                numero = nfTexto;
+                fonteNf = 'texto';
+            }
+        }
+    }
 
-    if (matchTransportador) {
-        valor = matchTransportador[1];
-        linhaValorTotal = matchTransportador[0];
-    } else if (matchParcelas) {
-        valor = matchParcelas[1];
-        linhaValorTotal = matchParcelas[0];
-    } else {
-        // Tática C: Fallbacks originais
-        const regexValorNota = /VALOR TOTAL DA NOTA[\s\S]{1,40}?(\d{1,3}(?:\.\d{3})*,\d{2})/i;
-        const matchValor = text.match(regexValorNota);
-        if (matchValor) {
-            valor = matchValor[1];
-            linhaValorTotal = matchValor[0];
+    // c) Via Nome do Arquivo (último recurso)
+    if ((numero === 'SN' || numero === '0') && nomeArquivo) {
+        const matchArq = String(nomeArquivo).match(/NF[_.\-\s]?0*(\d{1,12})/i);
+        if (matchArq) {
+            const nfArq = normalizarNumeroNF(matchArq[1]);
+            if (nfArq) {
+                numero = nfArq;
+                fonteNf = 'arquivo';
+            }
+        }
+    }
+
+    // Nunca persistir "0" se ainda for lixo residual
+    if (numero === '0') numero = 'SN';
+
+    // 2. Valor Total (O Caçador de DANFEs) — prioriza rótulo oficial, depois layouts legados
+    valor = '0,00';
+    let linhaValorTotal = '';
+
+    // Tática C aprimorada (Comercial Paty e similares): rótulo e valor em linhas distintas.
+    // Equivale a VALOR TOTAL DA NOTA[\s\S]{0,120}?(valor), mas ignora 0,00 intermediários (FRETE etc.).
+    const hitValorNota = valorAposRotulo(text, /VALOR\s+TOTAL\s+DA\s+NOTA/i, 120);
+    if (hitValorNota && parseValorBR(hitValorNota.valor) > 0) {
+        valor = hitValorNota.valor;
+        linhaValorTotal = hitValorNota.trecho;
+    }
+
+    // Tática A: valor espremido antes de TRANSPORTADOR (Padrão REIS COMERCIO)
+    if (parseValorBR(valor) <= 0) {
+        const matchTransportador = text.match(/(\d{1,3}(?:\.\d{3})*,\d{2})[\s\r\n]*(?:0,00[\s\r\n]*)*TRANSPORTADOR/i);
+        if (matchTransportador && parseValorBR(matchTransportador[1]) > 0) {
+            valor = matchTransportador[1];
+            linhaValorTotal = matchTransportador[0];
+        }
+    }
+
+    // Tática B: PARCELAS + R$
+    if (parseValorBR(valor) <= 0) {
+        const matchParcelas = text.match(/PARCELAS[\s\S]{1,50}?(?:R\$|R\s\$)\s*(\d{1,3}(?:\.\d{3})*,\d{2})/i);
+        if (matchParcelas && parseValorBR(matchParcelas[1]) > 0) {
+            valor = matchParcelas[1];
+            linhaValorTotal = matchParcelas[0];
+        }
+    }
+
+    // Fallback 1: quadro FATURA / DUPLICATA — VALOR ORIGINAL ou VALOR LÍQUIDO
+    if (parseValorBR(valor) <= 0) {
+        const hitFatura = valorAposRotulo(text, /VALOR\s+(?:ORIGINAL|L[ÍI]QUIDO)/i, 80);
+        if (hitFatura && parseValorBR(hitFatura.valor) > 0) {
+            valor = hitFatura.valor;
+            linhaValorTotal = hitFatura.trecho;
+        }
+    }
+
+    // Fallback 2: VALOR TOTAL DOS PRODUTOS
+    if (parseValorBR(valor) <= 0) {
+        const hitProdutos = valorAposRotulo(text, /VALOR\s+TOTAL\s+DOS\s+PRODUTOS/i, 120);
+        if (hitProdutos && parseValorBR(hitProdutos.valor) > 0) {
+            valor = hitProdutos.valor;
+            linhaValorTotal = hitProdutos.trecho;
         }
     }
 
     // Limpa zeros à esquerda em linhas coladas (ex.: 0,000,000,001.600,00)
-    const regexValorLimpo = /(?:^|[^0-9])([1-9]\d{0,2}(?:\.\d{3})*,\d{2})/g;
-    let matchValorLimpo;
-    let ultimoValorValido;
-    while ((matchValorLimpo = regexValorLimpo.exec(linhaValorTotal)) !== null) {
-        ultimoValorValido = matchValorLimpo[1];
-    }
-    let valorFinal = ultimoValorValido || valor;
-    // Captura o padrão monetário no final da linha de totais
+    // Só reaplica se ainda não há valor > 0, ou se o trecho é claramente "valores colados".
     if (linhaValorTotal) {
-        const regexMonetarioFinal = /(\d{1,3}(?:\.\d{3})*,\d{2})$/;
-        const matchValorFinal = linhaValorTotal.match(regexMonetarioFinal);
-        if (matchValorFinal) {
-            valorFinal = matchValorFinal[1];
+        const linhaColada = /(?:0,00){3,}/.test(linhaValorTotal.replace(/\s+/g, ''));
+        const regexValorLimpo = /(?:^|[^0-9])([1-9]\d{0,2}(?:\.\d{3})*,\d{2})/g;
+        let matchValorLimpo;
+        let ultimoValorValido;
+        while ((matchValorLimpo = regexValorLimpo.exec(linhaValorTotal)) !== null) {
+            ultimoValorValido = matchValorLimpo[1];
+        }
+        if (ultimoValorValido && (parseValorBR(valor) <= 0 || linhaColada)) {
+            valor = ultimoValorValido;
+        }
+        const matchValorFinal = linhaValorTotal.match(/(\d{1,3}(?:\.\d{3})*,\d{2})$/);
+        if (matchValorFinal && parseValorBR(matchValorFinal[1]) > 0 && (parseValorBR(valor) <= 0 || linhaColada)) {
+            valor = matchValorFinal[1];
         }
     }
-    valor = valorFinal;
 
     // 3. Emitente
     // ⛔️ BLACKLIST: termos estruturais da DANFE que jamais devem ser atribuídos como emitente
@@ -852,7 +955,12 @@ function extrairDadosNF(text) {
         destinatario = 'AMARELAO COMERCIO VAREJISTA DE ALIMENTOS LTDA';
     }
 
-    return { numero, valor, emitente, destinatario };
+    // Decimal limpo (ex.: 1800.00) — WhatsApp usa `valor` no padrão BR (1.800,00)
+    const valorDecimal = parseValorBR(valor).toFixed(2);
+
+    console.log(`[DANFE Parser] Emitente: ${emitente} | NF: ${numero} | Valor: ${valor} | Fonte NF: ${fonteNf}`);
+
+    return { numero, valor, valorDecimal, emitente, destinatario, fonteNf };
 }
 
 async function extrairDadosBoleto(text) {
