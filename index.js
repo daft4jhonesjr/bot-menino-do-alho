@@ -70,6 +70,9 @@ const enviarTelegram = async (mensagem) => {
 let sock = null;
 let botIniciando = false;
 let reconexaoAgendada = null;
+/** Estado em memória para o painel externo (sistema-menino-do-alho) */
+let ultimoQrCodeDataUrl = null;
+let statusConexao = 'desconectado'; // 'conectado' | 'qr_code' | 'desconectado' | 'reiniciando'
 const startupTime = Math.floor(Date.now() / 1000);
 const baileysLogger = pino({ level: 'silent' });
 
@@ -250,9 +253,11 @@ async function iniciarBot() {
             if (qr) {
                 qrcode.generate(qr, { small: true });
                 console.log('📲 Por favor, escaneie o QR Code acima!');
+                statusConexao = 'qr_code';
                 gravarStatusWP('qr_code');
                 try {
                     const base64 = await QRCodeLib.toDataURL(qr, { margin: 1, width: 300 });
+                    ultimoQrCodeDataUrl = base64;
                     gravarQRAtual(base64);
                     console.log('🖼️ QR Code salvo para exibição no painel web.');
                 } catch (err) {
@@ -264,6 +269,8 @@ async function iniciarBot() {
                 console.log('✅ Cliente WhatsApp (Baileys) conectado e pronto!');
                 console.log('🤖 Bot Financeiro (Boletos & NFs) iniciado!');
                 enviarTelegram('🟢 *Menino do Alho:* Sistema Iniciado e WhatsApp Conectado!');
+                statusConexao = 'conectado';
+                ultimoQrCodeDataUrl = null;
                 gravarStatusWP('conectado');
                 gravarQRAtual(null); // limpa o QR ao conectar
             }
@@ -274,8 +281,13 @@ async function iniciarBot() {
                     : lastDisconnect?.error?.output?.statusCode;
 
                 console.warn('🔌 Bot desconectado. statusCode:', statusCode);
-                gravarStatusWP('desconectado');
-                gravarQRAtual(null); // limpa o QR ao desconectar
+                // Mantém 'reiniciando' durante reset remoto; um novo evento qr sobrescreve para 'qr_code'
+                if (statusConexao !== 'reiniciando') {
+                    statusConexao = 'desconectado';
+                    ultimoQrCodeDataUrl = null;
+                    gravarStatusWP('desconectado');
+                    gravarQRAtual(null);
+                }
 
                 // Códigos que NÃO devem reconectar (evita loop infinito do 440)
                 const naoReconectar = [
@@ -1255,10 +1267,55 @@ process.on('SIGTERM', () => desligarComAviso('SIGTERM'));
 // ========================================================
 const PORT = process.env.PORT || 8080;
 
-http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json');
+function tokenControleEsperado() {
+    return process.env.API_BOT_TOKEN || process.env.API_TOKEN || API_BOT_TOKEN;
+}
 
-    if (req.url === '/health' || req.url === '/') {
+function validarApiKey(req) {
+    const key = req.headers['x-api-key'];
+    const esperado = tokenControleEsperado();
+    return Boolean(key && esperado && key === esperado);
+}
+
+function lerBodyJson(req) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+            if (chunks.length === 0) return resolve({});
+            try {
+                resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
+            } catch (err) {
+                reject(err);
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+function limparPastasSessaoBaileys() {
+    const pastas = new Set([
+        PASTA_AUTH_BAILEYS,
+        path.join(process.env.DATA_DIR || '/data', 'auth_info_baileys'),
+        path.join(__dirname, 'auth_info_baileys')
+    ]);
+    for (const pasta of pastas) {
+        try {
+            if (fs.existsSync(pasta)) {
+                fs.rmSync(pasta, { recursive: true, force: true });
+                console.log(`🧹 Sessão Baileys apagada: ${pasta}`);
+            }
+        } catch (err) {
+            console.warn(`⚠️ Falha ao apagar sessão em ${pasta}:`, err.message);
+        }
+    }
+}
+
+http.createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    const urlPath = (req.url || '/').split('?')[0];
+
+    if (urlPath === '/health' || urlPath === '/') {
         // Lê o status atual do WhatsApp para expor no health check
         let wpStatus = 'desconhecido';
         try {
@@ -1270,7 +1327,10 @@ http.createServer((req, res) => {
 
         res.writeHead(200);
         res.end(JSON.stringify({ status: 'ok', whatsapp: wpStatus, ts: Date.now() }));
-    } else if (req.url === '/api/qr') {
+        return;
+    }
+
+    if (urlPath === '/api/qr') {
         // QR Code para leitura remota (útil na interface do Render)
         try {
             if (fs.existsSync(CAMINHO_QR_ATUAL)) {
@@ -1278,19 +1338,90 @@ http.createServer((req, res) => {
                 const dados = JSON.parse(raw);
                 const expirado = (Date.now() - (dados.ts || 0)) > 60000;
                 res.writeHead(200);
-                res.end(JSON.stringify({ qr: expirado ? null : dados.qr }));
+                res.end(JSON.stringify({ qr: expirado ? null : (dados.qr || ultimoQrCodeDataUrl) }));
             } else {
                 res.writeHead(200);
-                res.end(JSON.stringify({ qr: null }));
+                res.end(JSON.stringify({ qr: ultimoQrCodeDataUrl }));
             }
         } catch (err) {
             res.writeHead(200);
-            res.end(JSON.stringify({ qr: null, erro: err.message }));
+            res.end(JSON.stringify({ qr: ultimoQrCodeDataUrl, erro: err.message }));
         }
-    } else {
-        res.writeHead(404);
-        res.end(JSON.stringify({ erro: 'Rota não encontrada' }));
+        return;
     }
+
+    // ── Rotas protegidas de controlo remoto (painel externo) ──
+    if (urlPath === '/api/controle/status' && req.method === 'GET') {
+        if (!validarApiKey(req)) {
+            res.writeHead(403);
+            res.end(JSON.stringify({ erro: 'Forbidden' }));
+            return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({
+            status: statusConexao,
+            qr_code: ultimoQrCodeDataUrl,
+            timestamp: new Date().toISOString()
+        }));
+        return;
+    }
+
+    if (urlPath === '/api/controle/resetar' && req.method === 'POST') {
+        if (!validarApiKey(req)) {
+            res.writeHead(403);
+            res.end(JSON.stringify({ erro: 'Forbidden' }));
+            return;
+        }
+
+        let body = {};
+        try {
+            body = await lerBodyJson(req);
+        } catch (_) {
+            body = {};
+        }
+
+        const limparSessao = body.limpar_sessao === true;
+
+        statusConexao = 'reiniciando';
+        ultimoQrCodeDataUrl = null;
+        gravarStatusWP('reiniciando');
+        gravarQRAtual(null);
+
+        if (limparSessao) {
+            limparPastasSessaoBaileys();
+        }
+
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, mensagem: 'Reiniciando conexão do robô...' }));
+
+        setTimeout(async () => {
+            try {
+                if (reconexaoAgendada) {
+                    clearTimeout(reconexaoAgendada);
+                    reconexaoAgendada = null;
+                }
+                await fecharSocketAnterior();
+
+                if (limparSessao) {
+                    // Railway/Render reinicia o container com a sessão limpa
+                    console.log('🔄 Reset com limpeza de sessão — encerrando processo para reinício automático...');
+                    process.exit(0);
+                }
+
+                console.log('🔄 Reset sem limpeza — reiniciando conexão Baileys...');
+                await iniciarBot();
+            } catch (err) {
+                console.error('❌ Falha no reset remoto:', err?.message || err);
+                statusConexao = 'desconectado';
+                gravarStatusWP('desconectado');
+            }
+        }, 500);
+        return;
+    }
+
+    res.writeHead(404);
+    res.end(JSON.stringify({ erro: 'Rota não encontrada' }));
 }).listen(PORT, '0.0.0.0', () => {
     console.log(`🌐 Servidor HTTP ativo em http://0.0.0.0:${PORT} (Render health check OK)`);
+    console.log('🔐 Controlo remoto: GET /api/controle/status | POST /api/controle/resetar');
 });
