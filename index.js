@@ -107,7 +107,7 @@ async function responderMensagem(jid, texto) {
  * 1) sanitiza lixo antes de %PDF- + pdf-parse
  * 2) repara XRef via pdf-lib e tenta pdf-parse de novo
  * 3) fallback tolerante com pdf2json
- * Não altera triagem/extração de DANFE/boleto — só devolve { text }.
+ * Não altera triagem/extração de DANFE/boleto — devolve { text, motor }.
  */
 async function extrairTextoPdfResiliente(pdfBuffer) {
     let buffer = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
@@ -157,12 +157,16 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     });
 
     const textoUtil = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    let ultimoTexto = '';
+    let ultimoMotor = 'pdf-parse';
 
     // ── Nível 1: pdf-parse direto ───────────────────────────────────────────
     try {
         const data = await pdf(buffer);
         const t = data?.text || '';
-        if (textoUtil(t).length >= 40) return { text: t };
+        ultimoTexto = t;
+        ultimoMotor = 'pdf-parse';
+        if (textoUtil(t).length >= 40) return { text: t, motor: 'pdf-parse' };
         console.log(`[PDF Reader] ⚠️ pdf-parse retornou pouco texto (${textoUtil(t).length} chars). Tentando reparar XRef com pdf-lib...`);
     } catch (errNivel1) {
         console.log(`[PDF Reader] ⚠️ pdf-parse falhou (${errNivel1.message}). Tentando reparar XRef com pdf-lib...`);
@@ -178,9 +182,11 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         const repairedBuffer = Buffer.from(repairedBytes);
         const data = await pdf(repairedBuffer);
         const t = data?.text || '';
+        ultimoTexto = t;
+        ultimoMotor = 'pdf-lib';
         if (textoUtil(t).length >= 40) {
             console.log('[PDF Reader] ✅ PDF reparado com sucesso via pdf-lib!');
-            return { text: t };
+            return { text: t, motor: 'pdf-lib' };
         }
         console.log(`[PDF Reader] ⚠️ Reparo pdf-lib ainda sem texto útil (${textoUtil(t).length} chars). Fallback pdf2json...`);
     } catch (errNivel2) {
@@ -190,9 +196,11 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     // ── Nível 3: fallback pdf2json ───────────────────────────────────────────
     try {
         const textoExtraido = await extrairComPdf2json(buffer);
+        ultimoTexto = textoExtraido || '';
+        ultimoMotor = 'pdf2json';
         if (textoUtil(textoExtraido).length >= 40) {
             console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${textoUtil(textoExtraido).length} chars).`);
-            return { text: textoExtraido || '' };
+            return { text: textoExtraido || '', motor: 'pdf2json' };
         }
         console.log(`[PDF Reader] ⚠️ pdf2json sem texto útil (${textoUtil(textoExtraido).length} chars). Tentando OCR...`);
     } catch (errNivel3) {
@@ -203,10 +211,11 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     try {
         const textoOcr = await extrairTextoPdfViaOcr(buffer);
         console.log(`[PDF Reader] ✅ Texto extraído via OCR (${textoUtil(textoOcr).length} chars).`);
-        return { text: textoOcr || '' };
+        return { text: textoOcr || '', motor: 'ocr' };
     } catch (errNivel4) {
-        console.error(`[PDF Reader] ❌ Todos os leitores falharam (incl. OCR): ${errNivel4.message}`);
-        throw errNivel4;
+        console.error(`[PDF Reader] ❌ OCR falhou: ${errNivel4.message}`);
+        // Não trava o fluxo: devolve o pouco que houver para o Raio-X / DESCONHECIDO
+        return { text: ultimoTexto || '', motor: ultimoMotor };
     }
 }
 
@@ -237,7 +246,8 @@ async function processarPdfRecebido(msg, buffer, nomeOriginal) {
     const jid = msg.key.remoteJid;
 
     try {
-        const { text } = await extrairTextoPdfResiliente(buffer);
+        const { text, motor } = await extrairTextoPdfResiliente(buffer);
+        const textoLimpo = String(text || '').replace(/\s+/g, ' ').trim();
 
         const tipoDoc = identificarTipoDocumento(text);
         console.log(`🔎 Tipo identificado: ${tipoDoc}`);
@@ -333,7 +343,17 @@ async function processarPdfRecebido(msg, buffer, nomeOriginal) {
             }, delayBoleto);
         } else {
             console.log('⚠️ Documento não reconhecido como Boleto ou DANFE.');
-            await responderMensagem(jid, '⚠️ Recebi o PDF, mas não identifiquei se é Boleto ou Nota Fiscal.');
+            console.log(`[RAIO-X DESCONHECIDO] Motor: ${motor} | Tamanho texto: ${String(text || '').length} chars`);
+            console.log(`[RAIO-X TEXTO BRUTO]: ${JSON.stringify(String(text || '').slice(0, 600))}`);
+            const amostra = textoLimpo.slice(0, 350) || '(VAZIO - PDF pode ser imagem escaneada sem camada de texto)';
+            await responderMensagem(
+                jid,
+                '⚠️ Recebi o PDF, mas não identifiquei se é Boleto ou Nota Fiscal.\n\n' +
+                '🔍 *Diagnóstico de Leitura:*\n' +
+                `• Motor: ${motor} (${String(text || '').length} caracteres)\n` +
+                '• Amostra extraída:\n' +
+                `\`${amostra}\``
+            );
         }
 
     } catch (err) {
@@ -679,41 +699,68 @@ function ehDanfeArmazemLacerda(text) {
         || /ARMAZEM\s+LACERDA/i.test(text);
 }
 
+/** Remove acentos + espaços e upper — para match compacto (OCR/pdf2json fragmentado). */
+function textoSemEspacosUpper(texto) {
+    return String(texto || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, '')
+        .toUpperCase();
+}
+
 /** Boleto Armazém Lacerda / COREL — mesmo CNPJ da DANFE (com ou sem zero à esquerda). */
 function ehBoletoArmazemLacerda(text) {
     if (!text) return false;
     const n = String(text).replace(/\s+/g, ' ');
+    const compacto = textoSemEspacosUpper(text);
     return n.includes('010.018.117/0001-56')
         || n.includes('10.018.117/0001-56')
         || n.includes('10018117000156')
+        || compacto.includes('10018117000156')
+        || compacto.includes('10.018.117/0001-56')
+        || compacto.includes('010.018.117/0001-56')
+        || compacto.includes('CORELCOMREPRESENTACOES')
         || /COREL\s+COM\s+REPRESENTA/i.test(n);
 }
 
-function temMarcadoresBoletoArmazemLacerda(textoNormalizado) {
-    const n = String(textoNormalizado || '');
+function temMarcadoresBoletoArmazemLacerda(texto, textoSemEspacos) {
+    const n = String(texto || '');
+    const s = String(textoSemEspacos || textoSemEspacosUpper(texto));
     return /Local\s+de\s+Pagamento/i.test(n)
         || /Ficha\s+de\s+Compensa[çc][ãa]o/i.test(n)
         || /Nosso\s+n[úu]mero/i.test(n)
         || /Valor\s+do\s+documento/i.test(n)
         || /237-2/.test(n)
         || /2379\d/.test(n.replace(/[\s.]/g, ''))
-        || /(?:\d[\s.]*){44,48}/.test(n);
+        || /(?:\d[\s.]*){44,48}/.test(n)
+        // Compacto (sem espaços) — OCR / pdf2json
+        || s.includes('LOCALDEPAGAMENTO')
+        || s.includes('FICHADECOMPENSACAO')
+        || s.includes('NOSSONUMERO')
+        || s.includes('VALORDODOCUMENTO')
+        || s.includes('237-2')
+        || s.includes('23793')
+        || /2379\d{10,}/.test(s);
 }
 
 function identificarTipoDocumento(text) {
     const texto = String(text || '');
-    const textoNormalizado = texto.replace(/\s+/g, ' ');
+    const textoLimpo = (texto || '').replace(/\s+/g, ' ').trim();
+    const textoSemEspacos = textoSemEspacosUpper(texto);
 
     // ── BOLETO Armazém Lacerda / COREL (ANTES da DANFE pelo mesmo CNPJ) ───────
-    // CNPJ/COREL + marcador bancário (Local de Pagamento, 237-2, linha digitável…)
-    // Aceita linha digitável com ou sem pontos/espaços (pdf2json/OCR).
+    // Match com e sem espaços (texto fragmentado / OCR).
     if (
-        ehBoletoArmazemLacerda(textoNormalizado)
-        && temMarcadoresBoletoArmazemLacerda(textoNormalizado)
+        ehBoletoArmazemLacerda(texto)
+        && temMarcadoresBoletoArmazemLacerda(textoLimpo, textoSemEspacos)
     ) {
         return 'BOLETO';
     }
-    if (/2379\d(?:[\d.\s]{40,60})/.test(textoNormalizado) || /2379\d{40,}/.test(textoNormalizado.replace(/[\s.]/g, ''))) {
+    if (
+        /2379\d(?:[\d.\s]{40,60})/.test(textoLimpo)
+        || /2379\d{40,}/.test(textoSemEspacos)
+        || textoSemEspacos.includes('23793')
+    ) {
         return 'BOLETO';
     }
 
@@ -739,15 +786,24 @@ function identificarTipoDocumento(text) {
         return 'BOLETO';
     }
 
-    // Último gatilho Lacerda/COREL antes de DESCONHECIDO (texto fragmentado)
-    if (
-        ehBoletoArmazemLacerda(textoNormalizado)
-        && temMarcadoresBoletoArmazemLacerda(textoNormalizado)
-    ) {
+    // Último gatilho compacto Lacerda/COREL antes de DESCONHECIDO
+    const empresaLacerdaCompacta = textoSemEspacos.includes('10018117000156')
+        || textoSemEspacos.includes('10.018.117/0001-56')
+        || textoSemEspacos.includes('010.018.117/0001-56')
+        || textoSemEspacos.includes('CORELCOMREPRESENTACOES');
+    const bancoCompacto = textoSemEspacos.includes('LOCALDEPAGAMENTO')
+        || textoSemEspacos.includes('FICHADECOMPENSACAO')
+        || textoSemEspacos.includes('NOSSONUMERO')
+        || textoSemEspacos.includes('VALORDODOCUMENTO')
+        || textoSemEspacos.includes('237-2')
+        || textoSemEspacos.includes('23793')
+        || /2379\d{10,}/.test(textoSemEspacos);
+    if (empresaLacerdaCompacta && bancoCompacto) {
         return 'BOLETO';
     }
 
-    console.log('[Triagem Debug] Amostra texto:', textoNormalizado.slice(0, 350));
+    console.log('[Triagem Debug] Amostra texto:', textoLimpo.slice(0, 350));
+    console.log('[Triagem Debug] Compacto:', textoSemEspacos.slice(0, 200));
     return 'DESCONHECIDO';
 }
 
@@ -1359,6 +1415,8 @@ function extrairDadosNF(text, nomeArquivo = '') {
 // ============================================================
 function extrairBoletoArmazemLacerda(textoBruto) {
     const text = String(textoBruto || '');
+    const textoLimpo = text.replace(/\s+/g, ' ').trim();
+    const textoSemEspacos = textoSemEspacosUpper(text);
     const beneficiario = 'ARMAZEM LACERDA LTDA';
     const cnpj_beneficiario = '10.018.117/0001-56';
 
@@ -1378,20 +1436,28 @@ function extrairBoletoArmazemLacerda(textoBruto) {
         return `${cnpj.slice(0, 2)}.${cnpj.slice(2, 5)}.${cnpj.slice(5, 8)}/${cnpj.slice(8, 12)}-${cnpj.slice(12)}`;
     };
 
-    // 1. Número da NF — instruções TITULO REF. NF …; fallback Nº do documento
+    // 1. Número da NF — instruções TITULO REF. NF …; fallback Nº do documento / compacto
     let nf = 'SN';
-    const matchNfInst = text.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i);
+    const matchNfInst = text.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i)
+        || textoLimpo.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i)
+        || textoSemEspacos.match(/TITULOREF\.?NF0*([0-9]{1,9})/i);
     if (matchNfInst) {
         nf = matchNfInst[1];
     } else {
-        const matchNfDoc = text.match(/N[º°]\s*do\s*documento[\s\S]{0,60}?0*([0-9]{1,9})(?:\/\d+)?/i);
+        const matchNfDoc = text.match(/N[º°]\s*do\s*documento[\s\S]{0,60}?0*([0-9]{1,9})(?:\/\d+)?/i)
+            || textoSemEspacos.match(/N[º°]?DODOCUMENTO0*([0-9]{1,9})/i);
         if (matchNfDoc) nf = matchNfDoc[1];
     }
 
     // 2. Valor do Documento — linha digitável (últimos 10 dígitos / 100); ignora juros/multa
     let valor = '0,00';
     let valorDecimal = '0.00';
-    const matchLinha = text.match(/2379\d[\d\.\s]{40,55}/);
+    // Aceita linha com pontos/espaços ou totalmente compactada (só dígitos)
+    const digitsOnly = text.replace(/\D/g, '');
+    const matchLinha = text.match(/2379\d[\d\.\s]{40,55}/)
+        || textoLimpo.match(/2379\d[\d.\s]{40,55}/)
+        || textoSemEspacos.match(/2379[\d.]{40,}/)
+        || digitsOnly.match(/2379\d{40,}/);
     if (matchLinha) {
         const digits = matchLinha[0].replace(/\D/g, '');
         // Sanidade: preferir exatamente 47 dígitos FEBRABAN
@@ -1422,8 +1488,10 @@ function extrairBoletoArmazemLacerda(textoBruto) {
         if (valor === '0,00') {
             const mVal2 = text.match(
                 /\( ?= ?\)\s*Valor\s*do\s*documento[\s\S]{0,50}?(\d{1,3}(?:\.\d{3})*,\d{2})/i
+            ) || textoLimpo.match(
+                /Valor\s*do\s*documento[\s\S]{0,40}?(\d{1,3}(?:\.\d{3})*,\d{2})/i
             );
-            if (mVal2 && !/JUROS|MULTA/i.test(text.slice(mVal2.index, mVal2.index + 80))) {
+            if (mVal2 && !/JUROS|MULTA/i.test(text.slice(mVal2.index || 0, (mVal2.index || 0) + 80))) {
                 valor = mVal2[1];
                 valorDecimal = parseFloat(valor.replace(/\./g, '').replace(',', '.')).toFixed(2);
             }
