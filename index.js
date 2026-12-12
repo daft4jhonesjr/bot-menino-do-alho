@@ -3,6 +3,8 @@ const QRCodeLib = require('qrcode');
 const pdf = require('pdf-parse');
 const { PDFDocument } = require('pdf-lib');
 const PDFParser = require('pdf2json');
+const { createCanvas } = require('@napi-rs/canvas');
+const { createWorker } = require('tesseract.js');
 const fs = require('fs');
 const axios = require('axios');
 const FormData = require('form-data');
@@ -154,10 +156,14 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         }
     });
 
+    const textoUtil = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+
     // ── Nível 1: pdf-parse direto ───────────────────────────────────────────
     try {
         const data = await pdf(buffer);
-        return { text: data?.text || '' };
+        const t = data?.text || '';
+        if (textoUtil(t).length >= 40) return { text: t };
+        console.log(`[PDF Reader] ⚠️ pdf-parse retornou pouco texto (${textoUtil(t).length} chars). Tentando reparar XRef com pdf-lib...`);
     } catch (errNivel1) {
         console.log(`[PDF Reader] ⚠️ pdf-parse falhou (${errNivel1.message}). Tentando reparar XRef com pdf-lib...`);
     }
@@ -171,8 +177,12 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         const repairedBytes = await pdfDoc.save({ useObjectStreams: false });
         const repairedBuffer = Buffer.from(repairedBytes);
         const data = await pdf(repairedBuffer);
-        console.log('[PDF Reader] ✅ PDF reparado com sucesso via pdf-lib!');
-        return { text: data?.text || '' };
+        const t = data?.text || '';
+        if (textoUtil(t).length >= 40) {
+            console.log('[PDF Reader] ✅ PDF reparado com sucesso via pdf-lib!');
+            return { text: t };
+        }
+        console.log(`[PDF Reader] ⚠️ Reparo pdf-lib ainda sem texto útil (${textoUtil(t).length} chars). Fallback pdf2json...`);
     } catch (errNivel2) {
         console.log(`[PDF Reader] ⚠️ Reparo pdf-lib falhou (${errNivel2.message}). Fallback pdf2json...`);
     }
@@ -180,11 +190,45 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     // ── Nível 3: fallback pdf2json ───────────────────────────────────────────
     try {
         const textoExtraido = await extrairComPdf2json(buffer);
-        console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${(textoExtraido || '').length} chars).`);
-        return { text: textoExtraido || '' };
+        if (textoUtil(textoExtraido).length >= 40) {
+            console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${textoUtil(textoExtraido).length} chars).`);
+            return { text: textoExtraido || '' };
+        }
+        console.log(`[PDF Reader] ⚠️ pdf2json sem texto útil (${textoUtil(textoExtraido).length} chars). Tentando OCR...`);
     } catch (errNivel3) {
-        console.error(`[PDF Reader] ❌ Todos os leitores falharam: ${errNivel3.message}`);
-        throw errNivel3;
+        console.log(`[PDF Reader] ⚠️ pdf2json falhou (${errNivel3.message}). Tentando OCR...`);
+    }
+
+    // ── Nível 4: OCR (boletos Bradesco Net Empresa = PDF só com imagem) ─────
+    try {
+        const textoOcr = await extrairTextoPdfViaOcr(buffer);
+        console.log(`[PDF Reader] ✅ Texto extraído via OCR (${textoUtil(textoOcr).length} chars).`);
+        return { text: textoOcr || '' };
+    } catch (errNivel4) {
+        console.error(`[PDF Reader] ❌ Todos os leitores falharam (incl. OCR): ${errNivel4.message}`);
+        throw errNivel4;
+    }
+}
+
+/** Renderiza a 1ª página do PDF em PNG e extrai texto com Tesseract (PT). */
+async function extrairTextoPdfViaOcr(pdfBuffer) {
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const data = new Uint8Array(Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer));
+    const loadingTask = pdfjs.getDocument({ data, disableWorker: true, useSystemFonts: true });
+    const pdfDoc = await loadingTask.promise;
+    const page = await pdfDoc.getPage(1);
+    const viewport = page.getViewport({ scale: 2.0 });
+    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const png = canvas.toBuffer('image/png');
+
+    const worker = await createWorker('por');
+    try {
+        const { data: result } = await worker.recognize(png);
+        return result?.text || '';
+    } finally {
+        await worker.terminate();
     }
 }
 
@@ -638,46 +682,72 @@ function ehDanfeArmazemLacerda(text) {
 /** Boleto Armazém Lacerda / COREL — mesmo CNPJ da DANFE (com ou sem zero à esquerda). */
 function ehBoletoArmazemLacerda(text) {
     if (!text) return false;
-    return text.includes('010.018.117/0001-56')
-        || text.includes('10.018.117/0001-56')
-        || text.includes('10018117000156')
-        || /COREL\s+COM\s+REPRESENTACOES/i.test(text);
+    const n = String(text).replace(/\s+/g, ' ');
+    return n.includes('010.018.117/0001-56')
+        || n.includes('10.018.117/0001-56')
+        || n.includes('10018117000156')
+        || /COREL\s+COM\s+REPRESENTA/i.test(n);
+}
+
+function temMarcadoresBoletoArmazemLacerda(textoNormalizado) {
+    const n = String(textoNormalizado || '');
+    return /Local\s+de\s+Pagamento/i.test(n)
+        || /Ficha\s+de\s+Compensa[çc][ãa]o/i.test(n)
+        || /Nosso\s+n[úu]mero/i.test(n)
+        || /Valor\s+do\s+documento/i.test(n)
+        || /237-2/.test(n)
+        || /2379\d/.test(n.replace(/[\s.]/g, ''))
+        || /(?:\d[\s.]*){44,48}/.test(n);
 }
 
 function identificarTipoDocumento(text) {
+    const texto = String(text || '');
+    const textoNormalizado = texto.replace(/\s+/g, ' ');
+
     // ── BOLETO Armazém Lacerda / COREL (ANTES da DANFE pelo mesmo CNPJ) ───────
-    // Linha digitável Bradesco OU termos de boleto + CNPJ 010.018.117/0001-56
+    // CNPJ/COREL + marcador bancário (Local de Pagamento, 237-2, linha digitável…)
+    // Aceita linha digitável com ou sem pontos/espaços (pdf2json/OCR).
     if (
-        /2379\d\.\d{5}/.test(text)
-        || (
-            ehBoletoArmazemLacerda(text)
-            && /Local\s+de\s+Pagamento|Benefici[aá]rio|Pagador\s*:/i.test(text)
-        )
+        ehBoletoArmazemLacerda(textoNormalizado)
+        && temMarcadoresBoletoArmazemLacerda(textoNormalizado)
     ) {
         return 'BOLETO';
     }
+    if (/2379\d(?:[\d.\s]{40,60})/.test(textoNormalizado) || /2379\d{40,}/.test(textoNormalizado.replace(/[\s.]/g, ''))) {
+        return 'BOLETO';
+    }
 
-    if (text.match(/DANFE|Nota Fiscal Eletrônica|Chave de acesso/i)) {
+    if (texto.match(/DANFE|Nota Fiscal Eletrônica|Chave de acesso/i)) {
         return 'DANFE';
     }
     // ── Checagem adicional: emitentes/assinaturas conhecidas que geram DANFEs ──────────────
     // L A DE ASSIS MARITIMO DOS SANTOS SACOLAS: pode vir sem o termo "DANFE" explícito no
     // texto extraído pelo pdf-parse dependendo do layout da impressão.
     if (
-        text.includes('54.502.793/0001-76') ||
-        text.toUpperCase().includes('L A DE ASSIS') ||
-        (text.match(/NFe\s*N[ºo°]/i) && text.match(/Chave\s*de\s*Acesso/i))
+        texto.includes('54.502.793/0001-76') ||
+        texto.toUpperCase().includes('L A DE ASSIS') ||
+        (texto.match(/NFe\s*N[ºo°]/i) && texto.match(/Chave\s*de\s*Acesso/i))
     ) {
         return 'DANFE';
     }
     // ARMAZEM LACERDA LTDA — CNPJ ou razão social (aceita quebras de linha entre as palavras)
-    if (ehDanfeArmazemLacerda(text)) {
+    if (ehDanfeArmazemLacerda(texto)) {
         return 'DANFE';
     }
     // Verifica palavras comuns de boleto
-    if (text.match(/Boleto|Pagador|Beneficiário|Nosso Número|Linha Digitável|341-7|237-2/i)) {
+    if (texto.match(/Boleto|Pagador|Beneficiário|Nosso Número|Linha Digitável|341-7|237-2/i)) {
         return 'BOLETO';
     }
+
+    // Último gatilho Lacerda/COREL antes de DESCONHECIDO (texto fragmentado)
+    if (
+        ehBoletoArmazemLacerda(textoNormalizado)
+        && temMarcadoresBoletoArmazemLacerda(textoNormalizado)
+    ) {
+        return 'BOLETO';
+    }
+
+    console.log('[Triagem Debug] Amostra texto:', textoNormalizado.slice(0, 350));
     return 'DESCONHECIDO';
 }
 
@@ -1378,9 +1448,10 @@ function extrairBoletoArmazemLacerda(textoBruto) {
     const aposPag = trechoPag.match(/Pagador\s*:?\s*([^\r\n]+)/i);
     if (aposPag) {
         const nomeLinha = aposPag[1]
-            .split(/CNPJ|CPF/i)[0]
-            .replace(/\.\s*$/, '')
+            .split(/CNPJ|CPF|\|/i)[0]
             .replace(/\s+/g, ' ')
+            .trim()
+            .replace(/[.|]+$/g, '')
             .trim();
         if (nomeLinha.length >= 3 && !/COREL|ARMAZEM\s+LACERDA/i.test(nomeLinha)) {
             pagador = nomeLinha;
