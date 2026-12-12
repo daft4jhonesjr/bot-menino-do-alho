@@ -1,6 +1,8 @@
 const qrcode = require('qrcode-terminal');
 const QRCodeLib = require('qrcode');
 const pdf = require('pdf-parse');
+const { PDFDocument } = require('pdf-lib');
+const PDFParser = require('pdf2json');
 const fs = require('fs');
 const axios = require('axios');
 const FormData = require('form-data');
@@ -98,13 +100,100 @@ async function responderMensagem(jid, texto) {
     }
 }
 
+/**
+ * Extrai texto de um PDF com 3 níveis de resiliência:
+ * 1) sanitiza lixo antes de %PDF- + pdf-parse
+ * 2) repara XRef via pdf-lib e tenta pdf-parse de novo
+ * 3) fallback tolerante com pdf2json
+ * Não altera triagem/extração de DANFE/boleto — só devolve { text }.
+ */
+async function extrairTextoPdfResiliente(pdfBuffer) {
+    let buffer = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+
+    // Remove bytes/lixo antes da assinatura %PDF-
+    const idx = buffer.indexOf('%PDF-');
+    if (idx > 0) {
+        console.log(`[PDF Reader] 🧹 Removendo ${idx} byte(s) de lixo antes de %PDF-`);
+        buffer = buffer.subarray(idx);
+    }
+
+    const decodificarTextoPdf2json = (raw) => {
+        const s = String(raw || '');
+        try {
+            return decodeURIComponent(s);
+        } catch {
+            // % isolado / sequência inválida → devolve bruto (ou só %XX válidos)
+            try {
+                return s.replace(/%[0-9A-Fa-f]{2}/g, (m) => {
+                    try { return decodeURIComponent(m); } catch { return m; }
+                });
+            } catch {
+                return s;
+            }
+        }
+    };
+
+    const extrairComPdf2json = (buf) => new Promise((resolve, reject) => {
+        const parser = new PDFParser(null, 1);
+        parser.on('pdfParser_dataError', (errData) => {
+            const msg = errData?.parserError || errData?.message || errData || 'pdf2json error';
+            reject(msg instanceof Error ? msg : new Error(String(msg)));
+        });
+        parser.on('pdfParser_dataReady', () => {
+            try {
+                const bruto = parser.getRawTextContent() || '';
+                resolve(decodificarTextoPdf2json(bruto));
+            } catch (e) {
+                reject(e);
+            }
+        });
+        try {
+            parser.parseBuffer(buf);
+        } catch (e) {
+            reject(e);
+        }
+    });
+
+    // ── Nível 1: pdf-parse direto ───────────────────────────────────────────
+    try {
+        const data = await pdf(buffer);
+        return { text: data?.text || '' };
+    } catch (errNivel1) {
+        console.log(`[PDF Reader] ⚠️ pdf-parse falhou (${errNivel1.message}). Tentando reparar XRef com pdf-lib...`);
+    }
+
+    // ── Nível 2: reparo XRef com pdf-lib + pdf-parse ─────────────────────────
+    try {
+        const pdfDoc = await PDFDocument.load(buffer, {
+            ignoreEncryption: true,
+            updateMetadata: false
+        });
+        const repairedBytes = await pdfDoc.save({ useObjectStreams: false });
+        const repairedBuffer = Buffer.from(repairedBytes);
+        const data = await pdf(repairedBuffer);
+        console.log('[PDF Reader] ✅ PDF reparado com sucesso via pdf-lib!');
+        return { text: data?.text || '' };
+    } catch (errNivel2) {
+        console.log(`[PDF Reader] ⚠️ Reparo pdf-lib falhou (${errNivel2.message}). Fallback pdf2json...`);
+    }
+
+    // ── Nível 3: fallback pdf2json ───────────────────────────────────────────
+    try {
+        const textoExtraido = await extrairComPdf2json(buffer);
+        console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${(textoExtraido || '').length} chars).`);
+        return { text: textoExtraido || '' };
+    } catch (errNivel3) {
+        console.error(`[PDF Reader] ❌ Todos os leitores falharam: ${errNivel3.message}`);
+        throw errNivel3;
+    }
+}
+
 async function processarPdfRecebido(msg, buffer, nomeOriginal) {
     console.log('📄 PDF detectado! Iniciando triagem...');
     const jid = msg.key.remoteJid;
 
     try {
-        const data = await pdf(buffer);
-        const text = data.text;
+        const { text } = await extrairTextoPdfResiliente(buffer);
 
         const tipoDoc = identificarTipoDocumento(text);
         console.log(`🔎 Tipo identificado: ${tipoDoc}`);
