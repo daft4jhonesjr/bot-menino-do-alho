@@ -539,6 +539,13 @@ function sanitizarNome(nome) {
     return nome.replace(/[\/\\:*?"<>|]/g, '').replace(/\s+/g, '_');
 }
 
+function ehDanfeArmazemLacerda(text) {
+    if (!text) return false;
+    return text.includes('10.018.117/0001-56')
+        || text.includes('10018117000156')
+        || /ARMAZEM\s+LACERDA/i.test(text);
+}
+
 function identificarTipoDocumento(text) {
     if (text.match(/DANFE|Nota Fiscal Eletrônica|Chave de acesso/i)) {
         return 'DANFE';
@@ -551,6 +558,10 @@ function identificarTipoDocumento(text) {
         text.toUpperCase().includes('L A DE ASSIS') ||
         (text.match(/NFe\s*N[ºo°]/i) && text.match(/Chave\s*de\s*Acesso/i))
     ) {
+        return 'DANFE';
+    }
+    // ARMAZEM LACERDA LTDA — CNPJ ou razão social (aceita quebras de linha entre as palavras)
+    if (ehDanfeArmazemLacerda(text)) {
         return 'DANFE';
     }
     // Verifica palavras comuns de boleto
@@ -633,6 +644,142 @@ function extrairDanfeAssisSacolas(text) {
     return { numero, valor, emitente, destinatario };
 }
 
+// ============================================================
+// 🏪  EXTRATOR ISOLADO — ARMAZEM LACERDA LTDA (DANFE)
+// ============================================================
+function extrairDanfeArmazemLacerda(textoBruto) {
+    const text = String(textoBruto || '');
+    const CNPJ_EMITENTE = '10.018.117/0001-56';
+    const emitente = 'ARMAZEM LACERDA LTDA';
+    const cnpj_emitente = CNPJ_EMITENTE;
+    const reValorBR = /\d{1,3}(?:\.\d{3})*,\d{2}/g;
+
+    const parseBR = (str) => {
+        if (!str) return 0;
+        return parseFloat(String(str).replace(/\./g, '').replace(',', '.')) || 0;
+    };
+
+    // 1. Chave de Acesso — 44 dígitos (grupos de 4, ignorando espaços)
+    let chaveAcesso = '';
+    const matchChave = text.match(/(?:\d{4}\s*){11}/);
+    if (matchChave) {
+        chaveAcesso = matchChave[0].replace(/\s+/g, '');
+        if (chaveAcesso.length > 44) chaveAcesso = chaveAcesso.substring(0, 44);
+        if (chaveAcesso.length !== 44) chaveAcesso = '';
+    }
+
+    // 2. Número da NF — prioridade: chave (índices 25..34); fallback: NF-e / Nº impresso
+    let numero = 'SN';
+    let fonteNf = 'nenhuma';
+    if (chaveAcesso.length === 44) {
+        const nfChave = chaveAcesso.slice(25, 34).replace(/^0+/, '');
+        if (nfChave) {
+            numero = nfChave;
+            fonteNf = 'chave';
+        }
+    }
+    if (numero === 'SN') {
+        const matchNf = text.match(/NF-e\s*([0-9\.]{3,15})/i)
+            || text.match(/N[º°]\s*(?:1\s*)?([0-9\.]{3,15})/i);
+        if (matchNf) {
+            const nfTexto = String(matchNf[1]).replace(/\D/g, '').replace(/^0+/, '');
+            if (nfTexto) {
+                numero = nfTexto;
+                fonteNf = 'texto';
+            }
+        }
+    }
+
+    // 3. Destinatário + CNPJ — seção DESTINATÁRIO…FATURA/CÁLCULO, com fallback NOME/RAZÃO SOCIAL
+    let destinatario = 'Não identificado';
+    let cnpj_destinatario = '';
+    const secDest = text.match(
+        /DESTINAT[AÁ]RIO(?:\s*\/\s*REMETENTE)?([\s\S]{0,1200}?)(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA|C[AÁ]LCULO\s*DO\s*IMPOSTO|TRANSPORTADOR)/i
+    );
+    const secNome = text.match(
+        /NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL([\s\S]{0,400}?)(?:DESTINAT[AÁ]RIO|FATURA|C[AÁ]LCULO\s*DO\s*IMPOSTO|TRANSPORTADOR)/i
+    );
+    const blocoDest = `${secNome ? secNome[1] : ''}\n${secDest ? secDest[1] : ''}`;
+
+    const matchNome = blocoDest.match(/^\s*([A-ZÀ-Ú0-9][A-ZÀ-Ú0-9\s\.\&\-\/]{2,120}?)(?:\r?\n|$)/m)
+        || text.match(/NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL[\r\n]+([^\r\n]+)/i);
+    if (matchNome) {
+        let cand = matchNome[1]
+            .replace(/\s+/g, ' ')
+            .replace(/^[\.\-\s\|]+|[\.\-\s\|]+$/g, '')
+            .trim();
+        if (
+            cand.length > 3
+            && /[A-Za-zÀ-ú]{3,}/.test(cand)
+            && !/ARMAZEM\s+LACERDA/i.test(cand)
+            && !/NOME|RAZ[AÃ]O|CNPJ|CPF|DESTINAT/i.test(cand)
+        ) {
+            destinatario = cand;
+        }
+    }
+
+    const cnpjs = [...text.matchAll(/(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})/g)].map(m => m[1]);
+    const cnpjNoBloco = [...blocoDest.matchAll(/(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})/g)].map(m => m[1]);
+    const cnpjCand = [...cnpjNoBloco, ...cnpjs].find(c => c !== CNPJ_EMITENTE);
+    if (cnpjCand) cnpj_destinatario = cnpjCand;
+
+    // 4. Valor Total da Nota — último valor monetário > 0 após VALOR TOTAL DA NOTA (até TRANSPORTADOR);
+    //    valida/complementa com o valor da FATURA/DUPLICATA (nº + vencimento + valor colados).
+    let valor = '0,00';
+    const blocoImposto = text.match(
+        /VALOR\s*TOTAL\s*DA\s*NOTA([\s\S]{0,500}?)(?:TRANSPORTADOR|DADOS\s*DO\s*PRODUTO|C[AÁ]LCULO\s*DO\s*ISSQN)/i
+    );
+    if (blocoImposto) {
+        const valores = [...blocoImposto[1].matchAll(reValorBR)].map(m => m[0]);
+        const positivos = valores.filter(v => parseBR(v) > 0);
+        if (positivos.length) valor = positivos[positivos.length - 1];
+    }
+
+    // Layout Lacerda cola "001" + "07/01/2027" + "65.850,00" → evita capturar "765.850,00" do ano
+    let valorFatura = '';
+    const matchFaturaColada = text.match(
+        /(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA)[\s\S]{0,300}?(\d{3})(\d{2}\/\d{2}\/\d{4})(\d{1,3}(?:\.\d{3})*,\d{2})/i
+    );
+    if (matchFaturaColada) {
+        valorFatura = matchFaturaColada[3];
+    } else {
+        const matchFaturaEspacada = text.match(
+            /(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA)[\s\S]{0,300}?\d{2}\/\d{2}\/\d{4}\s*(\d{1,3}(?:\.\d{3})*,\d{2})/i
+        );
+        if (matchFaturaEspacada) valorFatura = matchFaturaEspacada[1];
+    }
+    if (parseBR(valorFatura) > 0) {
+        if (valor === '0,00' || parseBR(valor) === parseBR(valorFatura)) {
+            valor = valorFatura;
+        }
+        // Se divergir, mantém o último positivo do quadro de imposto (já capturado acima)
+    }
+
+    const valorFormatado = valor;
+    const valorDecimal = parseBR(valor).toFixed(2);
+
+    // 5. Data de Emissão
+    let dataEmissao = '';
+    const matchData = text.match(/DATA\s*DA\s*EMISS[AÃ]O[\s\S]{0,300}?(\d{2}\/\d{2}\/\d{4})/i)
+        || text.match(/(\d{2}\/\d{2}\/\d{4})\s+\d{2}:\d{2}:\d{2}/);
+    if (matchData) dataEmissao = matchData[1];
+
+    console.log(`[DANFE Armazém Lacerda] NF: ${numero} | Destinatário: ${destinatario} | Valor Total: ${valorFormatado}`);
+
+    return {
+        numero,
+        valor: valorFormatado,
+        valorDecimal,
+        emitente,
+        cnpj_emitente,
+        destinatario,
+        cnpj_destinatario,
+        chaveAcesso,
+        dataEmissao,
+        fonteNf
+    };
+}
+
 // --- EXTRAÇÃO DE NOTA FISCAL (DANFE) - VERSÃO V6 (CHAVE + VALOR ROBUSTO) ---
 function parseValorBR(str) {
     if (!str) return 0;
@@ -689,6 +836,9 @@ function extrairDadosNF(text, nomeArquivo = '') {
     // ── ROTEAMENTO SEGURO: emitentes com extrator isolado ───────────────────────
     // Qualquer emitente listado aqui é desviado para sua função dedicada.
     // Nenhuma lógica existente (DESTAK, MF, SOBERANA, etc.) é tocada.
+    if (ehDanfeArmazemLacerda(text)) {
+        return extrairDanfeArmazemLacerda(text);
+    }
     if (text.includes('54.502.793/0001-76') || text.toUpperCase().includes('L A DE ASSIS')) {
         return extrairDanfeAssisSacolas(text);
     }
