@@ -1,0 +1,6 @@
+# Railway Nixpacks — Node 20 + Poppler (pdftoppm) para OCR de PDFs imagem
+[phases.setup]
+nixPkgs = ["nodejs_20", "poppler_utils"]
+
+[start]
+cmd = "node index.js"

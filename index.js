@@ -1,11 +1,23 @@
+// Polyfill exigido por pdfjs-dist / pdf-to-img em Node < 22 (Railway Node 18/20)
+if (typeof Promise.withResolvers !== 'function') {
+    Promise.withResolvers = function () {
+        let resolve, reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+}
+
 const qrcode = require('qrcode-terminal');
 const QRCodeLib = require('qrcode');
 const pdf = require('pdf-parse');
 const { PDFDocument } = require('pdf-lib');
 const PDFParser = require('pdf2json');
 const { createWorker } = require('tesseract.js');
-const { pdf: pdfToImg } = require('pdf-to-img');
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 const axios = require('axios');
 const FormData = require('form-data');
 const cron = require('node-cron');
@@ -13,6 +25,11 @@ const path = require('path');
 const os = require('os');
 const http = require('http');
 const pino = require('pino');
+
+// Lazy: carrega só no fallback OCR (após polyfill acima)
+function carregarPdfToImg() {
+    return require('pdf-to-img').pdf;
+}
 
 function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -217,7 +234,8 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     // ── Nível 4: OCR contingência (PDF rasterizado / Bradesco Net Empresa) ──
     try {
         const textoOcr = await extrairTextoPdfViaOcr(buffer);
-        console.log(`[PDF Reader] ✅ OCR concluído com sucesso (${String(textoOcr || '').length} chars).`);
+        const amostra = String(textoOcr || '').replace(/\s+/g, ' ').slice(0, 150);
+        console.log(`[PDF Reader] ✅ OCR concluído (${String(textoOcr || '').length} chars): ${amostra}`);
         return { text: textoOcr || '', motor: 'tesseract-ocr' };
     } catch (errNivel4) {
         console.error(`[PDF Reader] ❌ OCR falhou: ${errNivel4.message}`);
@@ -226,26 +244,109 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     }
 }
 
-/** Renderiza páginas do PDF em PNG (alta res) e extrai texto com Tesseract por+eng. */
+/**
+ * PDF → PNG → Tesseract.
+ * Tentativa A: pdftoppm (poppler-utils) — sem pdfjs/canvas.
+ * Tentativa B: pdf-to-img (protegido pelo polyfill Promise.withResolvers).
+ */
 async function extrairTextoPdfViaOcr(pdfBuffer) {
     const buf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
-    const doc = await pdfToImg(buf, { scale: 2.5 });
-    const maxPaginas = Math.min(doc.length || 1, 2);
-    const partes = [];
+    let pngBuffers = [];
 
+    // ── Tentativa A: pdftoppm nativo ─────────────────────────────────────────
+    try {
+        pngBuffers = renderPdfComPdftoppm(buf);
+        if (pngBuffers.length) {
+            console.log(`[PDF Reader] 🖼️ Render via pdftoppm (${pngBuffers.length} página(s)).`);
+        }
+    } catch (errPoppler) {
+        console.log(`[PDF Reader] ⚠️ pdftoppm indisponível (${errPoppler.message}). Fallback pdf-to-img...`);
+        pngBuffers = [];
+    }
+
+    // ── Tentativa B: pdf-to-img + polyfill ───────────────────────────────────
+    if (!pngBuffers.length) {
+        const pdfToImg = carregarPdfToImg();
+        const doc = await pdfToImg(buf, { scale: 2.5 });
+        try {
+            const maxPaginas = Math.min(doc.length || 1, 2);
+            for (let p = 1; p <= maxPaginas; p++) {
+                pngBuffers.push(await doc.getPage(p));
+            }
+            console.log(`[PDF Reader] 🖼️ Render via pdf-to-img (${pngBuffers.length} página(s)).`);
+        } finally {
+            if (typeof doc.destroy === 'function') await doc.destroy();
+        }
+    }
+
+    if (!pngBuffers.length) {
+        throw new Error('Nenhuma página PNG gerada para OCR');
+    }
+
+    const partes = [];
     const worker = await createWorker(['por', 'eng']);
     try {
-        for (let p = 1; p <= maxPaginas; p++) {
-            const png = await doc.getPage(p);
+        for (const png of pngBuffers) {
             const { data: result } = await worker.recognize(png);
             if (result?.text) partes.push(result.text);
         }
     } finally {
         await worker.terminate();
-        if (typeof doc.destroy === 'function') await doc.destroy();
     }
 
     return partes.join('\n');
+}
+
+/** Converte PDF → PNG com pdftoppm (poppler-utils). Retorna array de Buffers. */
+function renderPdfComPdftoppm(pdfBuffer) {
+    const stamp = Date.now();
+    const tmpPdfPath = path.join(os.tmpdir(), `ocr_${stamp}.pdf`);
+    const tmpPrefix = path.join(os.tmpdir(), `ocr_${stamp}_page`);
+    const gerados = [];
+
+    try {
+        fs.writeFileSync(tmpPdfPath, pdfBuffer);
+        execFileSync('pdftoppm', [
+            '-png',
+            '-r', '250',
+            '-f', '1',
+            '-l', '2',
+            tmpPdfPath,
+            tmpPrefix
+        ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+        // pdftoppm gera: prefix-1.png, prefix-2.png, …
+        for (let i = 1; i <= 2; i++) {
+            const candidato = `${tmpPrefix}-${i}.png`;
+            if (fs.existsSync(candidato)) {
+                gerados.push(candidato);
+            }
+        }
+        // Alguns builds usam prefix-01.png
+        if (!gerados.length) {
+            for (const nome of fs.readdirSync(os.tmpdir())) {
+                if (nome.startsWith(`ocr_${stamp}_page`) && nome.endsWith('.png')) {
+                    gerados.push(path.join(os.tmpdir(), nome));
+                }
+            }
+            gerados.sort();
+        }
+
+        return gerados.map((p) => fs.readFileSync(p));
+    } finally {
+        try { if (fs.existsSync(tmpPdfPath)) fs.unlinkSync(tmpPdfPath); } catch (_) {}
+        for (const p of gerados) {
+            try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
+        }
+        // Limpa PNGs restantes do prefixo
+        try {
+            for (const nome of fs.readdirSync(os.tmpdir())) {
+                if (nome.startsWith(`ocr_${stamp}`)) {
+                    try { fs.unlinkSync(path.join(os.tmpdir(), nome)); } catch (_) {}
+                }
+            }
+        } catch (_) {}
+    }
 }
 
 async function processarPdfRecebido(msg, buffer, nomeOriginal) {

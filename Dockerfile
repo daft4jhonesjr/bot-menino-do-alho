@@ -1,13 +1,14 @@
-# Railway / Node — bot-boletos (Baileys + OCR Tesseract)
+# Railway / Node — bot-boletos (Baileys + OCR Tesseract + Poppler)
 FROM node:20-bookworm-slim
 
 WORKDIR /app
 
-# Dependências de sistema mínimas (@napi-rs/canvas / pdfjs via pdf-to-img)
+# poppler-utils → pdftoppm (PDF→PNG nativo, sem depender de pdfjs canvas)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     fontconfig \
     fonts-liberation \
+    poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json* ./
