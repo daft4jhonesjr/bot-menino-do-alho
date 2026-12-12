@@ -3,8 +3,8 @@ const QRCodeLib = require('qrcode');
 const pdf = require('pdf-parse');
 const { PDFDocument } = require('pdf-lib');
 const PDFParser = require('pdf2json');
-const { createCanvas } = require('@napi-rs/canvas');
 const { createWorker } = require('tesseract.js');
+const { pdf: pdfToImg } = require('pdf-to-img');
 const fs = require('fs');
 const axios = require('axios');
 const FormData = require('form-data');
@@ -103,11 +103,12 @@ async function responderMensagem(jid, texto) {
 }
 
 /**
- * Extrai texto de um PDF com 3 níveis de resiliência:
+ * Extrai texto de um PDF com 4 níveis de resiliência:
  * 1) sanitiza lixo antes de %PDF- + pdf-parse
  * 2) repara XRef via pdf-lib e tenta pdf-parse de novo
  * 3) fallback tolerante com pdf2json
- * Não altera triagem/extração de DANFE/boleto — devolve { text, motor }.
+ * 4) OCR Tesseract (somente se texto útil < 80 chars — PDF imagem)
+ * Devolve { text, motor }.
  */
 async function extrairTextoPdfResiliente(pdfBuffer) {
     let buffer = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
@@ -156,7 +157,13 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         }
     });
 
-    const textoUtil = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    // Ignora "-----Page (0) Break-----" do pdf2json e conta só chars úteis
+    const charsUteis = (t) => String(t || '')
+        .replace(/-+Page\s*\(\d+\)\s*Break-+/gi, '')
+        .replace(/\s+/g, '')
+        .trim()
+        .length;
+
     let ultimoTexto = '';
     let ultimoMotor = 'pdf-parse';
 
@@ -166,8 +173,8 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         const t = data?.text || '';
         ultimoTexto = t;
         ultimoMotor = 'pdf-parse';
-        if (textoUtil(t).length >= 40) return { text: t, motor: 'pdf-parse' };
-        console.log(`[PDF Reader] ⚠️ pdf-parse retornou pouco texto (${textoUtil(t).length} chars). Tentando reparar XRef com pdf-lib...`);
+        if (charsUteis(t) >= 80) return { text: t, motor: 'pdf-parse' };
+        console.log(`[PDF Reader] ⚠️ pdf-parse retornou pouco texto (${charsUteis(t)} chars úteis). Tentando reparar XRef com pdf-lib...`);
     } catch (errNivel1) {
         console.log(`[PDF Reader] ⚠️ pdf-parse falhou (${errNivel1.message}). Tentando reparar XRef com pdf-lib...`);
     }
@@ -184,11 +191,11 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         const t = data?.text || '';
         ultimoTexto = t;
         ultimoMotor = 'pdf-lib';
-        if (textoUtil(t).length >= 40) {
+        if (charsUteis(t) >= 80) {
             console.log('[PDF Reader] ✅ PDF reparado com sucesso via pdf-lib!');
             return { text: t, motor: 'pdf-lib' };
         }
-        console.log(`[PDF Reader] ⚠️ Reparo pdf-lib ainda sem texto útil (${textoUtil(t).length} chars). Fallback pdf2json...`);
+        console.log(`[PDF Reader] ⚠️ Reparo pdf-lib ainda sem texto útil (${charsUteis(t)} chars). Fallback pdf2json...`);
     } catch (errNivel2) {
         console.log(`[PDF Reader] ⚠️ Reparo pdf-lib falhou (${errNivel2.message}). Fallback pdf2json...`);
     }
@@ -198,20 +205,20 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
         const textoExtraido = await extrairComPdf2json(buffer);
         ultimoTexto = textoExtraido || '';
         ultimoMotor = 'pdf2json';
-        if (textoUtil(textoExtraido).length >= 40) {
-            console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${textoUtil(textoExtraido).length} chars).`);
+        if (charsUteis(textoExtraido) >= 80) {
+            console.log(`[PDF Reader] ✅ Texto extraído via pdf2json (${charsUteis(textoExtraido)} chars úteis).`);
             return { text: textoExtraido || '', motor: 'pdf2json' };
         }
-        console.log(`[PDF Reader] ⚠️ pdf2json sem texto útil (${textoUtil(textoExtraido).length} chars). Tentando OCR...`);
+        console.log(`[PDF Reader] 🔍 PDF sem camada de texto detectado (${charsUteis(textoExtraido)} chars úteis). Iniciando OCR (Tesseract)...`);
     } catch (errNivel3) {
-        console.log(`[PDF Reader] ⚠️ pdf2json falhou (${errNivel3.message}). Tentando OCR...`);
+        console.log(`[PDF Reader] ⚠️ pdf2json falhou (${errNivel3.message}). Iniciando OCR (Tesseract)...`);
     }
 
-    // ── Nível 4: OCR (boletos Bradesco Net Empresa = PDF só com imagem) ─────
+    // ── Nível 4: OCR contingência (PDF rasterizado / Bradesco Net Empresa) ──
     try {
         const textoOcr = await extrairTextoPdfViaOcr(buffer);
-        console.log(`[PDF Reader] ✅ Texto extraído via OCR (${textoUtil(textoOcr).length} chars).`);
-        return { text: textoOcr || '', motor: 'ocr' };
+        console.log(`[PDF Reader] ✅ OCR concluído com sucesso (${String(textoOcr || '').length} chars).`);
+        return { text: textoOcr || '', motor: 'tesseract-ocr' };
     } catch (errNivel4) {
         console.error(`[PDF Reader] ❌ OCR falhou: ${errNivel4.message}`);
         // Não trava o fluxo: devolve o pouco que houver para o Raio-X / DESCONHECIDO
@@ -219,26 +226,26 @@ async function extrairTextoPdfResiliente(pdfBuffer) {
     }
 }
 
-/** Renderiza a 1ª página do PDF em PNG e extrai texto com Tesseract (PT). */
+/** Renderiza páginas do PDF em PNG (alta res) e extrai texto com Tesseract por+eng. */
 async function extrairTextoPdfViaOcr(pdfBuffer) {
-    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
-    const data = new Uint8Array(Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer));
-    const loadingTask = pdfjs.getDocument({ data, disableWorker: true, useSystemFonts: true });
-    const pdfDoc = await loadingTask.promise;
-    const page = await pdfDoc.getPage(1);
-    const viewport = page.getViewport({ scale: 2.0 });
-    const canvas = createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-    const ctx = canvas.getContext('2d');
-    await page.render({ canvasContext: ctx, viewport }).promise;
-    const png = canvas.toBuffer('image/png');
+    const buf = Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer);
+    const doc = await pdfToImg(buf, { scale: 2.5 });
+    const maxPaginas = Math.min(doc.length || 1, 2);
+    const partes = [];
 
-    const worker = await createWorker('por');
+    const worker = await createWorker(['por', 'eng']);
     try {
-        const { data: result } = await worker.recognize(png);
-        return result?.text || '';
+        for (let p = 1; p <= maxPaginas; p++) {
+            const png = await doc.getPage(p);
+            const { data: result } = await worker.recognize(png);
+            if (result?.text) partes.push(result.text);
+        }
     } finally {
         await worker.terminate();
+        if (typeof doc.destroy === 'function') await doc.destroy();
     }
+
+    return partes.join('\n');
 }
 
 async function processarPdfRecebido(msg, buffer, nomeOriginal) {
@@ -295,7 +302,7 @@ async function processarPdfRecebido(msg, buffer, nomeOriginal) {
             }, delayDANFE);
 
         } else if (tipoDoc === 'BOLETO') {
-            const dados = await extrairDadosBoleto(text);
+            const dados = await extrairDadosBoleto(text, nomeOriginal);
             let avisoDuplicado = "";
             const pastaBoletos = './boletos';
             const pastaOriginais = './boletos/originais';
@@ -708,39 +715,54 @@ function textoSemEspacosUpper(texto) {
         .toUpperCase();
 }
 
+/** OCR costuma trocar 0↔O em CNPJ/linha digitável — normaliza para dígitos. */
+function normalizarOcrDigitos(texto) {
+    return String(texto || '')
+        .replace(/[Oo]/g, '0')
+        .replace(/[Il|]/g, '1');
+}
+
 /** Boleto Armazém Lacerda / COREL — mesmo CNPJ da DANFE (com ou sem zero à esquerda). */
 function ehBoletoArmazemLacerda(text) {
     if (!text) return false;
     const n = String(text).replace(/\s+/g, ' ');
     const compacto = textoSemEspacosUpper(text);
+    const compactoDig = textoSemEspacosUpper(normalizarOcrDigitos(text));
     return n.includes('010.018.117/0001-56')
         || n.includes('10.018.117/0001-56')
         || n.includes('10018117000156')
         || compacto.includes('10018117000156')
+        || compactoDig.includes('10018117000156')
         || compacto.includes('10.018.117/0001-56')
         || compacto.includes('010.018.117/0001-56')
         || compacto.includes('CORELCOMREPRESENTACOES')
+        || compacto.includes('CORELCOMREPRESENT')
         || /COREL\s+COM\s+REPRESENTA/i.test(n);
 }
 
 function temMarcadoresBoletoArmazemLacerda(texto, textoSemEspacos) {
     const n = String(texto || '');
     const s = String(textoSemEspacos || textoSemEspacosUpper(texto));
+    const sDig = textoSemEspacosUpper(normalizarOcrDigitos(n));
     return /Local\s+de\s+Pagamento/i.test(n)
         || /Ficha\s+de\s+Compensa[çc][ãa]o/i.test(n)
         || /Nosso\s+n[úu]mero/i.test(n)
         || /Valor\s+do\s+documento/i.test(n)
+        || /BRADESCO/i.test(n)
         || /237-2/.test(n)
         || /2379\d/.test(n.replace(/[\s.]/g, ''))
         || /(?:\d[\s.]*){44,48}/.test(n)
-        // Compacto (sem espaços) — OCR / pdf2json
+        // Compacto (sem espaços) — OCR / pdf2json / O↔0
         || s.includes('LOCALDEPAGAMENTO')
         || s.includes('FICHADECOMPENSACAO')
         || s.includes('NOSSONUMERO')
         || s.includes('VALORDODOCUMENTO')
+        || s.includes('BRADESCO')
         || s.includes('237-2')
         || s.includes('23793')
-        || /2379\d{10,}/.test(s);
+        || sDig.includes('23793')
+        || /2379\d{10,}/.test(s)
+        || /2379\d{10,}/.test(sDig);
 }
 
 function identificarTipoDocumento(text) {
@@ -786,18 +808,24 @@ function identificarTipoDocumento(text) {
         return 'BOLETO';
     }
 
-    // Último gatilho compacto Lacerda/COREL antes de DESCONHECIDO
+    // Último gatilho compacto Lacerda/COREL antes de DESCONHECIDO (tolera OCR 0↔O)
+    const textoSemEspacosDig = textoSemEspacosUpper(normalizarOcrDigitos(texto));
     const empresaLacerdaCompacta = textoSemEspacos.includes('10018117000156')
+        || textoSemEspacosDig.includes('10018117000156')
         || textoSemEspacos.includes('10.018.117/0001-56')
         || textoSemEspacos.includes('010.018.117/0001-56')
-        || textoSemEspacos.includes('CORELCOMREPRESENTACOES');
+        || textoSemEspacos.includes('CORELCOMREPRESENTACOES')
+        || textoSemEspacos.includes('CORELCOMREPRESENT');
     const bancoCompacto = textoSemEspacos.includes('LOCALDEPAGAMENTO')
         || textoSemEspacos.includes('FICHADECOMPENSACAO')
         || textoSemEspacos.includes('NOSSONUMERO')
         || textoSemEspacos.includes('VALORDODOCUMENTO')
+        || textoSemEspacos.includes('BRADESCO')
         || textoSemEspacos.includes('237-2')
         || textoSemEspacos.includes('23793')
-        || /2379\d{10,}/.test(textoSemEspacos);
+        || textoSemEspacosDig.includes('23793')
+        || /2379\d{10,}/.test(textoSemEspacos)
+        || /2379\d{10,}/.test(textoSemEspacosDig);
     if (empresaLacerdaCompacta && bancoCompacto) {
         return 'BOLETO';
     }
@@ -1413,10 +1441,11 @@ function extrairDadosNF(text, nomeArquivo = '') {
 // ============================================================
 // 🏦  EXTRATOR ISOLADO — BOLETO ARMAZEM LACERDA / COREL (Bradesco)
 // ============================================================
-function extrairBoletoArmazemLacerda(textoBruto) {
+function extrairBoletoArmazemLacerda(textoBruto, nomeArquivo = '') {
     const text = String(textoBruto || '');
     const textoLimpo = text.replace(/\s+/g, ' ').trim();
-    const textoSemEspacos = textoSemEspacosUpper(text);
+    const textoOcrNorm = normalizarOcrDigitos(text);
+    const textoSemEspacos = textoSemEspacosUpper(textoOcrNorm);
     const beneficiario = 'ARMAZEM LACERDA LTDA';
     const cnpj_beneficiario = '10.018.117/0001-56';
 
@@ -1427,7 +1456,7 @@ function extrairBoletoArmazemLacerda(textoBruto) {
     };
 
     const normalizarCnpj14 = (raw) => {
-        const digitos = String(raw || '').replace(/\D/g, '');
+        const digitos = normalizarOcrDigitos(String(raw || '')).replace(/\D/g, '');
         // Remove zero à esquerda extra (15 dígitos → 14)
         const cnpj = digitos.length === 15 && digitos.startsWith('0')
             ? digitos.slice(1)
@@ -1436,25 +1465,31 @@ function extrairBoletoArmazemLacerda(textoBruto) {
         return `${cnpj.slice(0, 2)}.${cnpj.slice(2, 5)}.${cnpj.slice(5, 8)}/${cnpj.slice(8, 12)}-${cnpj.slice(12)}`;
     };
 
-    // 1. Número da NF — instruções TITULO REF. NF …; fallback Nº do documento / compacto
+    // 1. Número da NF — instruções TITULO REF. NF …; fallback Nº do documento / compacto / nome do arquivo
     let nf = 'SN';
-    const matchNfInst = text.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i)
-        || textoLimpo.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i)
+    const matchNfInst = text.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9OIl]{1,9})/i)
+        || textoLimpo.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9OIl]{1,9})/i)
         || textoSemEspacos.match(/TITULOREF\.?NF0*([0-9]{1,9})/i);
     if (matchNfInst) {
-        nf = matchNfInst[1];
+        nf = normalizarOcrDigitos(matchNfInst[1]).replace(/\D/g, '').replace(/^0+/, '') || 'SN';
     } else {
-        const matchNfDoc = text.match(/N[º°]\s*do\s*documento[\s\S]{0,60}?0*([0-9]{1,9})(?:\/\d+)?/i)
+        const matchNfDoc = text.match(/N[º°]\s*do\s*documento[\s\S]{0,60}?0*([0-9OIl]{1,9})(?:\/\d+)?/i)
             || textoSemEspacos.match(/N[º°]?DODOCUMENTO0*([0-9]{1,9})/i);
-        if (matchNfDoc) nf = matchNfDoc[1];
+        if (matchNfDoc) {
+            nf = normalizarOcrDigitos(matchNfDoc[1]).replace(/\D/g, '').replace(/^0+/, '') || 'SN';
+        }
+    }
+    if ((nf === 'SN' || !nf) && nomeArquivo) {
+        const matchArq = String(nomeArquivo).match(/NF\s*0*([0-9]{3,9})/i);
+        if (matchArq) nf = matchArq[1].replace(/^0+/, '');
     }
 
     // 2. Valor do Documento — linha digitável (últimos 10 dígitos / 100); ignora juros/multa
     let valor = '0,00';
     let valorDecimal = '0.00';
-    // Aceita linha com pontos/espaços ou totalmente compactada (só dígitos)
-    const digitsOnly = text.replace(/\D/g, '');
-    const matchLinha = text.match(/2379\d[\d\.\s]{40,55}/)
+    // Aceita linha com pontos/espaços ou totalmente compactada (só dígitos); OCR 0↔O
+    const digitsOnly = normalizarOcrDigitos(text).replace(/\D/g, '');
+    const matchLinha = textoOcrNorm.match(/2379\d[\d\.\s]{40,55}/)
         || textoLimpo.match(/2379\d[\d.\s]{40,55}/)
         || textoSemEspacos.match(/2379[\d.]{40,}/)
         || digitsOnly.match(/2379\d{40,}/);
@@ -1554,14 +1589,14 @@ function extrairBoletoArmazemLacerda(textoBruto) {
     };
 }
 
-async function extrairDadosBoleto(text) {
+async function extrairDadosBoleto(text, nomeArquivo = '') {
     console.log("=== TEXTO BRUTO DO PDF (BOLETO) ===");
     console.log(text);
     console.log("===================================");
 
     // ── ROTEAMENTO SEGURO: boleto Armazém Lacerda / COREL (isolado) ──────────
     if (ehBoletoArmazemLacerda(text)) {
-        return extrairBoletoArmazemLacerda(text);
+        return extrairBoletoArmazemLacerda(text, nomeArquivo);
     }
     // ─────────────────────────────────────────────────────────────────────────
 
