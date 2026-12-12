@@ -635,7 +635,28 @@ function ehDanfeArmazemLacerda(text) {
         || /ARMAZEM\s+LACERDA/i.test(text);
 }
 
+/** Boleto Armazém Lacerda / COREL — mesmo CNPJ da DANFE (com ou sem zero à esquerda). */
+function ehBoletoArmazemLacerda(text) {
+    if (!text) return false;
+    return text.includes('010.018.117/0001-56')
+        || text.includes('10.018.117/0001-56')
+        || text.includes('10018117000156')
+        || /COREL\s+COM\s+REPRESENTACOES/i.test(text);
+}
+
 function identificarTipoDocumento(text) {
+    // ── BOLETO Armazém Lacerda / COREL (ANTES da DANFE pelo mesmo CNPJ) ───────
+    // Linha digitável Bradesco OU termos de boleto + CNPJ 010.018.117/0001-56
+    if (
+        /2379\d\.\d{5}/.test(text)
+        || (
+            ehBoletoArmazemLacerda(text)
+            && /Local\s+de\s+Pagamento|Benefici[aá]rio|Pagador\s*:/i.test(text)
+        )
+    ) {
+        return 'BOLETO';
+    }
+
     if (text.match(/DANFE|Nota Fiscal Eletrônica|Chave de acesso/i)) {
         return 'DANFE';
     }
@@ -1263,10 +1284,148 @@ function extrairDadosNF(text, nomeArquivo = '') {
     return { numero, valor, valorDecimal, emitente, destinatario, fonteNf };
 }
 
+// ============================================================
+// 🏦  EXTRATOR ISOLADO — BOLETO ARMAZEM LACERDA / COREL (Bradesco)
+// ============================================================
+function extrairBoletoArmazemLacerda(textoBruto) {
+    const text = String(textoBruto || '');
+    const beneficiario = 'ARMAZEM LACERDA LTDA';
+    const cnpj_beneficiario = '10.018.117/0001-56';
+
+    const formatarValorBR = (num) => {
+        const n = Number(num);
+        if (!Number.isFinite(n)) return '0,00';
+        return n.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    };
+
+    const normalizarCnpj14 = (raw) => {
+        const digitos = String(raw || '').replace(/\D/g, '');
+        // Remove zero à esquerda extra (15 dígitos → 14)
+        const cnpj = digitos.length === 15 && digitos.startsWith('0')
+            ? digitos.slice(1)
+            : digitos.slice(-14);
+        if (cnpj.length !== 14) return '';
+        return `${cnpj.slice(0, 2)}.${cnpj.slice(2, 5)}.${cnpj.slice(5, 8)}/${cnpj.slice(8, 12)}-${cnpj.slice(12)}`;
+    };
+
+    // 1. Número da NF — instruções TITULO REF. NF …; fallback Nº do documento
+    let nf = 'SN';
+    const matchNfInst = text.match(/TITULO\s+REF\.?\s*NF\s*0*([0-9]{1,9})/i);
+    if (matchNfInst) {
+        nf = matchNfInst[1];
+    } else {
+        const matchNfDoc = text.match(/N[º°]\s*do\s*documento[\s\S]{0,60}?0*([0-9]{1,9})(?:\/\d+)?/i);
+        if (matchNfDoc) nf = matchNfDoc[1];
+    }
+
+    // 2. Valor do Documento — linha digitável (últimos 10 dígitos / 100); ignora juros/multa
+    let valor = '0,00';
+    let valorDecimal = '0.00';
+    const matchLinha = text.match(/2379\d[\d\.\s]{40,55}/);
+    if (matchLinha) {
+        const digits = matchLinha[0].replace(/\D/g, '');
+        // Sanidade: preferir exatamente 47 dígitos FEBRABAN
+        const linha47 = digits.length >= 47 ? digits.slice(0, 47) : digits;
+        if (linha47.length >= 10) {
+            const centavos = parseInt(linha47.slice(-10), 10);
+            if (Number.isFinite(centavos)) {
+                valorDecimal = (centavos / 100).toFixed(2);
+                valor = formatarValorBR(centavos / 100);
+            }
+        }
+    }
+    if (valor === '0,00') {
+        // Campo textual (=) Valor do documento — evita blocos de JUROS/MULTA
+        const trechos = [...text.matchAll(
+            /\( ?= ?\)\s*Valor\s*do\s*documento([\s\S]{0,80})/gi
+        )];
+        for (const t of trechos) {
+            const bloco = t[1] || '';
+            if (/JUROS|MULTA/i.test(bloco)) continue;
+            const mVal = bloco.match(/(\d{1,3}(?:\.\d{3})*,\d{2})/);
+            if (mVal) {
+                valor = mVal[1];
+                valorDecimal = parseFloat(valor.replace(/\./g, '').replace(',', '.')).toFixed(2);
+                break;
+            }
+        }
+        if (valor === '0,00') {
+            const mVal2 = text.match(
+                /\( ?= ?\)\s*Valor\s*do\s*documento[\s\S]{0,50}?(\d{1,3}(?:\.\d{3})*,\d{2})/i
+            );
+            if (mVal2 && !/JUROS|MULTA/i.test(text.slice(mVal2.index, mVal2.index + 80))) {
+                valor = mVal2[1];
+                valorDecimal = parseFloat(valor.replace(/\./g, '').replace(',', '.')).toFixed(2);
+            }
+        }
+    }
+
+    // 3. Vencimento — DD/MM/AAAA após "Vencimento" (ignora 07.01.2027 da multa)
+    let vencimento = 'Indefinido';
+    const matchVenc = text.match(
+        /Vencimento(?![\s\S]{0,40}MULTA)[\s\S]{0,80}?(\d{2}\/\d{2}\/\d{4})/i
+    ) || text.match(/Vencimento[\s\S]{0,60}?(\d{2}\/\d{2}\/\d{4})/i);
+    if (matchVenc) vencimento = matchVenc[1];
+
+    // 4. Pagador + CNPJ (normaliza zero à esquerda 009… → 09…)
+    let pagador = 'Não identificado';
+    let cnpj_pagador = '';
+    const idxPagador = text.search(/Pagador\s*:/i);
+    const trechoPag = idxPagador >= 0
+        ? text.slice(idxPagador, idxPagador + 400)
+        : text;
+
+    const aposPag = trechoPag.match(/Pagador\s*:?\s*([^\r\n]+)/i);
+    if (aposPag) {
+        const nomeLinha = aposPag[1]
+            .split(/CNPJ|CPF/i)[0]
+            .replace(/\.\s*$/, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (nomeLinha.length >= 3 && !/COREL|ARMAZEM\s+LACERDA/i.test(nomeLinha)) {
+            pagador = nomeLinha;
+        }
+    }
+    if (pagador === 'Não identificado') {
+        const matchPagNome = trechoPag.match(
+            /([A-ZÀ-Ú][A-ZÀ-Ú0-9\s\.\&\-\']{2,80}?(?:LTDA|S\/A|S\.A\.?|ME|EPP|EIRELI)\.?)/i
+        );
+        if (matchPagNome && !/COREL|ARMAZEM\s+LACERDA/i.test(matchPagNome[1])) {
+            pagador = matchPagNome[1].replace(/\.\s*$/, '').replace(/\s+/g, ' ').trim();
+        }
+    }
+    const matchCnpjPag = trechoPag.match(
+        /(?:CNPJ\s*\/?\s*CPF|CPF\s*\/?\s*CNPJ)\s*:?\s*([0-9\.\-\/]{14,22})/i
+    ) || trechoPag.match(/(0*\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})/);
+    if (matchCnpjPag) {
+        cnpj_pagador = normalizarCnpj14(matchCnpjPag[1]);
+    }
+
+    console.log(`[Boleto Armazém Lacerda] NF: ${nf} | Pagador: ${pagador} | Vencimento: ${vencimento} | Valor: ${valor}`);
+
+    return {
+        pagador,
+        beneficiario,
+        cnpj_beneficiario,
+        cnpj_pagador,
+        vencimento,
+        valor,
+        valorDecimal,
+        nf
+    };
+}
+
 async function extrairDadosBoleto(text) {
     console.log("=== TEXTO BRUTO DO PDF (BOLETO) ===");
     console.log(text);
     console.log("===================================");
+
+    // ── ROTEAMENTO SEGURO: boleto Armazém Lacerda / COREL (isolado) ──────────
+    if (ehBoletoArmazemLacerda(text)) {
+        return extrairBoletoArmazemLacerda(text);
+    }
+    // ─────────────────────────────────────────────────────────────────────────
+
     // 🛡️ 1. INTERCEPTADOR EXCLUSIVO PARA "COMERCIAL PATY"
     if (text.toUpperCase().includes('COMERCIAL PATY')) {
         let valorFinal = "0,00";
