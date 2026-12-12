@@ -779,31 +779,51 @@ function extrairDanfeArmazemLacerda(textoBruto) {
         }
     }
 
-    // 3. Destinatário + CNPJ — seção DESTINATÁRIO…FATURA/CÁLCULO, com fallback NOME/RAZÃO SOCIAL
+    // 3. Destinatário + CNPJ — ignora cabeçalhos de tabela; aceita pdf-parse (após rótulo)
+    //    e pdf2json (razão social aparece ANTES de NOME/RAZÃO SOCIAL).
     let destinatario = 'Não identificado';
     let cnpj_destinatario = '';
-    const secDest = text.match(
-        /DESTINAT[AÁ]RIO(?:\s*\/\s*REMETENTE)?([\s\S]{0,1200}?)(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA|C[AÁ]LCULO\s*DO\s*IMPOSTO|TRANSPORTADOR)/i
-    );
-    const secNome = text.match(
-        /NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL([\s\S]{0,400}?)(?:DESTINAT[AÁ]RIO|FATURA|C[AÁ]LCULO\s*DO\s*IMPOSTO|TRANSPORTADOR)/i
-    );
-    const blocoDest = `${secNome ? secNome[1] : ''}\n${secDest ? secDest[1] : ''}`;
+    const reBlacklistDest = /C\.?\s*N\.?\s*P\.?\s*J|C\.?\s*P\.?\s*F|CNPJ|CPF|DATA\s*DA\s*EMISS|INSCRI[CÇ][AÃ]O\s*ESTADUAL|ENDERE[CÇ]O|MUNIC[IÍ]PIO|NOME\s*\/?\s*RAZ|DESTINAT|BAIRRO|DISTRITO|\bCEP\b|FONE\s*\/?\s*FAX|HORA\s*DE\s*SA[IÍ]DA|VALOR\s*TOTAL|DUPLICATA|VENCIMENTO/i;
+    const reEmpresa = /([A-ZÀ-Ú][A-ZÀ-Ú0-9\s\.\&\-\']{2,80}?(?:LTDA|S\/A|S\.A\.?|ME|EPP|EIRELI))\b/gi;
 
-    const matchNome = blocoDest.match(/^\s*([A-ZÀ-Ú0-9][A-ZÀ-Ú0-9\s\.\&\-\/]{2,120}?)(?:\r?\n|$)/m)
-        || text.match(/NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL[\r\n]+([^\r\n]+)/i);
-    if (matchNome) {
-        let cand = matchNome[1]
-            .replace(/\s+/g, ' ')
-            .replace(/^[\.\-\s\|]+|[\.\-\s\|]+$/g, '')
-            .trim();
-        if (
-            cand.length > 3
-            && /[A-Za-zÀ-ú]{3,}/.test(cand)
-            && !/ARMAZEM\s+LACERDA/i.test(cand)
-            && !/NOME|RAZ[AÃ]O|CNPJ|CPF|DESTINAT/i.test(cand)
-        ) {
+    const limparCandDest = (raw) => String(raw || '')
+        .replace(/\s+/g, ' ')
+        .replace(/^[\.\-\s\|]+|[\.\-\s\|]+$/g, '')
+        .trim();
+
+    const ehDestinatarioValido = (cand) => {
+        const c = limparCandDest(cand);
+        if (c.length < 5) return false;
+        if (!/[A-Za-zÀ-ú]{3,}/.test(c)) return false;
+        if (reBlacklistDest.test(c)) return false;
+        if (/ARMAZEM\s+LACERDA/i.test(c)) return false;
+        return true;
+    };
+
+    // Janela ao redor de DESTINATÁRIO / NOME/RAZÃO (antes e depois — cobre os 2 layouts)
+    const idxDest = text.search(/DESTINAT[AÁ]RIO(?:\s*\/\s*REMETENTE)?/i);
+    const idxNome = text.search(/NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL/i);
+    const ancora = idxNome >= 0 ? idxNome : idxDest;
+    const blocoDest = ancora >= 0
+        ? text.slice(Math.max(0, ancora - 400), Math.min(text.length, ancora + 500))
+        : text.slice(0, 2000);
+
+    // Linha imediatamente após NOME/RAZÃO SOCIAL (pdf-parse)
+    const aposNome = text.match(/NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL[\s\S]{0,80}?[\r\n]+([^\r\n]+)/i);
+    // Linha imediatamente antes de NOME/RAZÃO SOCIAL (pdf2json)
+    const antesNome = text.match(/([^\r\n]+)\r?\n[^\r\n]*NOME\s*\/\s*RAZ[AÃ]O\s*SOCIAL/i);
+
+    const candidatos = [];
+    if (aposNome) candidatos.push(limparCandDest(aposNome[1]));
+    if (antesNome) candidatos.push(limparCandDest(antesNome[1]));
+    for (const m of blocoDest.matchAll(reEmpresa)) {
+        candidatos.push(limparCandDest(m[1]));
+    }
+
+    for (const cand of candidatos) {
+        if (ehDestinatarioValido(cand)) {
             destinatario = cand;
+            break;
         }
     }
 
@@ -812,36 +832,76 @@ function extrairDanfeArmazemLacerda(textoBruto) {
     const cnpjCand = [...cnpjNoBloco, ...cnpjs].find(c => c !== CNPJ_EMITENTE);
     if (cnpjCand) cnpj_destinatario = cnpjCand;
 
-    // 4. Valor Total da Nota — último valor monetário > 0 após VALOR TOTAL DA NOTA (até TRANSPORTADOR);
-    //    valida/complementa com o valor da FATURA/DUPLICATA (nº + vencimento + valor colados).
+    // 4. Valor Total da Nota — NUNCA usar VALOR TOTAL DOS PRODUTOS.
+    //    pdf-parse: valores DEPOIS do rótulo (TRANSPORTADOR vem depois).
+    //    pdf2json: valores ANTES do rótulo (TRANSPORTADOR vem antes — ordem invertida).
     let valor = '0,00';
-    const blocoImposto = text.match(
-        /VALOR\s*TOTAL\s*DA\s*NOTA([\s\S]{0,500}?)(?:TRANSPORTADOR|DADOS\s*DO\s*PRODUTO|C[AÁ]LCULO\s*DO\s*ISSQN)/i
-    );
-    if (blocoImposto) {
-        const valores = [...blocoImposto[1].matchAll(reValorBR)].map(m => m[0]);
-        const positivos = valores.filter(v => parseBR(v) > 0);
-        if (positivos.length) valor = positivos[positivos.length - 1];
+    let valoresEncontradosDebug = [];
+    const labelNota = text.match(/VALOR\s+TOTAL\s+DA\s+NOTA/i);
+
+    if (labelNota && labelNota.index != null) {
+        const idx = labelNota.index;
+        const labelLen = labelNota[0].length;
+
+        // Passo A — janela DEPOIS do rótulo (até TRANSPORTADOR ou 250 chars)
+        const afterSlice = text.slice(idx + labelLen);
+        const cutTransp = afterSlice.search(/TRANSPORTADOR/i);
+        const layoutPdfParse = cutTransp >= 0; // TRANSPORTADOR após o rótulo ⇒ ordem normal
+        const blocoDepois = layoutPdfParse
+            ? afterSlice.slice(0, Math.min(cutTransp, 500))
+            : afterSlice.slice(0, 250);
+        const valsDepois = [...blocoDepois.matchAll(reValorBR)].map(m => m[0]);
+        const posDepois = valsDepois.filter(v => parseBR(v) > 0);
+
+        // Passo A (pdf2json) — linha de valores imediatamente acima do rótulo
+        // (não usar janela ampla: a fatura/ano colado geraria falso "765.850,00")
+        let posAntes = [];
+        if (!layoutPdfParse) {
+            const linhasAntes = text.slice(0, idx).split(/\r?\n/);
+            for (let i = linhasAntes.length - 1; i >= 0 && i >= linhasAntes.length - 6; i--) {
+                const nums = [...linhasAntes[i].matchAll(reValorBR)]
+                    .map(m => m[0])
+                    .filter(v => parseBR(v) > 0);
+                if (nums.length) {
+                    posAntes = nums;
+                    break;
+                }
+            }
+        }
+
+        valoresEncontradosDebug = [
+            ...posAntes.map(v => `antes:${v}`),
+            ...posDepois.map(v => `depois:${v}`)
+        ];
+
+        if (layoutPdfParse && posDepois.length) {
+            // Último > 0 do bloco = VALOR TOTAL DA NOTA (ICMS ST / produtos vêm antes)
+            valor = posDepois[posDepois.length - 1];
+        } else if (posAntes.length) {
+            valor = posAntes[posAntes.length - 1];
+        } else if (posDepois.length) {
+            valor = posDepois[posDepois.length - 1];
+        }
     }
 
-    // Layout Lacerda cola "001" + "07/01/2027" + "65.850,00" → evita capturar "765.850,00" do ano
-    let valorFatura = '';
-    const matchFaturaColada = text.match(
-        /(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA)[\s\S]{0,300}?(\d{3})(\d{2}\/\d{2}\/\d{4})(\d{1,3}(?:\.\d{3})*,\d{2})/i
-    );
-    if (matchFaturaColada) {
-        valorFatura = matchFaturaColada[3];
-    } else {
-        const matchFaturaEspacada = text.match(
-            /(?:FATURA\s*\/\s*DUPLICATA|FATURA\/DUPLICATA)[\s\S]{0,300}?\d{2}\/\d{2}\/\d{4}\s*(\d{1,3}(?:\.\d{3})*,\d{2})/i
-        );
-        if (matchFaturaEspacada) valorFatura = matchFaturaEspacada[1];
-    }
-    if (parseBR(valorFatura) > 0) {
-        if (valor === '0,00' || parseBR(valor) === parseBR(valorFatura)) {
-            valor = valorFatura;
+    // Passo B — FATURA/DUPLICATA (só se Passo A ainda for 0); cobre ordem normal e invertida
+    if (valor === '0,00' || parseBR(valor) === 0) {
+        const idxFat = text.search(/FATURA\s*\/?\s*DUPLICATA/i);
+        if (idxFat >= 0) {
+            const trechoFat = text.slice(Math.max(0, idxFat - 350), Math.min(text.length, idxFat + 350));
+            // Prefere padrão nº + vencimento + valor (colado ou espaçado)
+            const matchFat = trechoFat.match(/(\d{3})\s*(\d{2}\/\d{2}\/\d{4})\s*(\d{1,3}(?:\.\d{3})*,\d{2})/)
+                || trechoFat.match(/(\d{2}\/\d{2}\/\d{4})\s+(\d{1,3}(?:\.\d{3})*,\d{2})/);
+            if (matchFat) {
+                const valorFatura = matchFat[matchFat.length - 1];
+                if (parseBR(valorFatura) > 0) valor = valorFatura;
+            } else {
+                const idxCalc = trechoFat.search(/C[AÁ]LCULO\s+DO\s+IMPOSTO/i);
+                const sub = idxCalc >= 0 ? trechoFat.slice(0, idxCalc) : trechoFat;
+                const posFat = [...sub.matchAll(reValorBR)].map(m => m[0]).filter(v => parseBR(v) > 0);
+                if (posFat.length) valor = posFat[posFat.length - 1];
+            }
         }
-        // Se divergir, mantém o último positivo do quadro de imposto (já capturado acima)
     }
 
     const valorFormatado = valor;
@@ -853,6 +913,7 @@ function extrairDanfeArmazemLacerda(textoBruto) {
         || text.match(/(\d{2}\/\d{2}\/\d{4})\s+\d{2}:\d{2}:\d{2}/);
     if (matchData) dataEmissao = matchData[1];
 
+    console.log(`[DANFE Armazém Lacerda] Valores encontrados após VALOR TOTAL DA NOTA: ${valoresEncontradosDebug.join(', ') || '(nenhum)'} | Selecionado: ${valorFormatado} | Destinatário: ${destinatario}`);
     console.log(`[DANFE Armazém Lacerda] NF: ${numero} | Destinatário: ${destinatario} | Valor Total: ${valorFormatado}`);
 
     return {
