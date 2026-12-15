@@ -37,10 +37,21 @@ function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
 // Localmente, usa __dirname como fallback.
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 
+// Sessão Baileys: prefere o volume persistente /data (Railway) quando ele existe.
+const baseDataDir = fs.existsSync('/data') ? '/data' : (process.env.DATA_DIR || __dirname);
+const authFolder = path.join(baseDataDir, 'auth_info_baileys');
+const PASTA_AUTH_BAILEYS = authFolder;
+
+try {
+    fs.mkdirSync(authFolder, { recursive: true });
+} catch (err) {
+    console.warn('⚠️ Não foi possível preparar a pasta de sessão Baileys:', err.message);
+}
+console.log('📁 Diretório de sessão Baileys:', authFolder);
+
 const CAMINHO_DADOS_FINANCEIROS = path.join(DATA_DIR, 'dados_financeiros.json');
 const CAMINHO_WP_STATUS = path.join(DATA_DIR, 'wp_status.json');
 const CAMINHO_QR_ATUAL = path.join(DATA_DIR, 'qr_current.json');
-const PASTA_AUTH_BAILEYS = path.join(DATA_DIR, 'auth_info_baileys');
 
 function gravarStatusWP(status) {
     try {
@@ -91,11 +102,53 @@ const enviarTelegram = async (mensagem) => {
 let sock = null;
 let botIniciando = false;
 let reconexaoAgendada = null;
+let tentativasReconexao = 0;
+let geracaoConexao = 0;
+let encerramentoSolicitado = false;
 /** Estado em memória para o painel externo (sistema-menino-do-alho) */
 let ultimoQrCodeDataUrl = null;
 let statusConexao = 'desconectado'; // 'conectado' | 'qr_code' | 'desconectado' | 'reiniciando'
 const startupTime = Math.floor(Date.now() / 1000);
 const baileysLogger = pino({ level: 'silent' });
+const BACKOFF_RECONEXAO_MS = [5000, 10000, 15000];
+
+function nomeStatusBaileys(statusCode) {
+    const mapa = {
+        401: 'loggedOut',
+        403: 'forbidden',
+        408: 'connectionLost/timedOut',
+        411: 'multideviceMismatch',
+        428: 'connectionClosed',
+        440: 'connectionReplaced',
+        500: 'badSession',
+        503: 'unavailableService',
+        515: 'restartRequired'
+    };
+    if (statusCode == null) return 'desconhecido (queda de rede ou socket sem código)';
+    return mapa[statusCode] || 'outro';
+}
+
+function atrasoReconexaoProgressivo() {
+    const indice = Math.min(tentativasReconexao, BACKOFF_RECONEXAO_MS.length - 1);
+    const atraso = BACKOFF_RECONEXAO_MS[indice];
+    tentativasReconexao += 1;
+    return atraso;
+}
+
+function agendarReconexao(atrasoMs, detalhe) {
+    if (reconexaoAgendada) clearTimeout(reconexaoAgendada);
+    console.warn(`🔄 Reconexão automática em ${Math.round(atrasoMs / 1000)}s — ${detalhe}`);
+    reconexaoAgendada = setTimeout(() => {
+        reconexaoAgendada = null;
+        if (encerramentoSolicitado) return;
+        gravarStatusWP('iniciando');
+        iniciarBot().catch(err => {
+            console.error('❌ Falha ao reconectar:', err.message);
+            statusConexao = 'desconectado';
+            gravarStatusWP('desconectado');
+        });
+    }, atrasoMs);
+}
 
 async function fecharSocketAnterior() {
     if (!sock) return;
@@ -491,24 +544,40 @@ async function iniciarBot() {
         // Fecha socket anterior antes de criar um novo (evita erro 440 Connection Replaced)
         await fecharSocketAnterior();
 
+        if (reconexaoAgendada) {
+            clearTimeout(reconexaoAgendada);
+            reconexaoAgendada = null;
+        }
+        const geracaoAtual = ++geracaoConexao;
+
         const { state, saveCreds } = await useMultiFileAuthState(PASTA_AUTH_BAILEYS);
 
         // Versão dinâmica do protocolo — evita rejeição 405 da Meta
         const { version, isLatest } = await fetchLatestBaileysVersion();
         console.log(`📦 Baileys WA version: ${version.join('.')} (latest: ${isLatest})`);
+        console.log('⚙️ Socket: browser=Ubuntu/Chrome/20.0.04 | markOnlineOnConnect=false | syncFullHistory=false | connectTimeoutMs=60000 | keepAliveIntervalMs=25000');
 
         sock = makeWASocket({
             version,
             auth: state,
             logger: baileysLogger,
             printQRInTerminal: false,
-            // 👻 MODO FANTASMA: não marca a sessão como online — preserva push no celular
-            markOnlineOnConnect: false
+            // Desktop Linux: identidade estável em container (Railway)
+            browser: ['Ubuntu', 'Chrome', '20.0.04'],
+            // Preserva o push no celular — sem conflito de presença com o aparelho principal
+            markOnlineOnConnect: false,
+            // Histórico completo estoura memória e estoura o timeout da sincronização inicial
+            syncFullHistory: false,
+            connectTimeoutMs: 60000,
+            // Ping do WebSocket abaixo do idle do proxy do Railway / WhatsApp
+            keepAliveIntervalMs: 25000
         });
 
         sock.ev.on('creds.update', saveCreds);
 
         sock.ev.on('connection.update', async (update) => {
+            if (geracaoAtual !== geracaoConexao) return;
+
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -527,6 +596,11 @@ async function iniciarBot() {
             }
 
             if (connection === 'open') {
+                if (reconexaoAgendada) {
+                    clearTimeout(reconexaoAgendada);
+                    reconexaoAgendada = null;
+                }
+                tentativasReconexao = 0;
                 console.log('✅ Cliente WhatsApp (Baileys) conectado e pronto!');
                 console.log('🤖 Bot Financeiro (Boletos & NFs) iniciado!');
                 enviarTelegram('🟢 *Menino do Alho:* Sistema Iniciado e WhatsApp Conectado!');
@@ -537,54 +611,70 @@ async function iniciarBot() {
             }
 
             if (connection === 'close') {
-                const statusCode = (lastDisconnect?.error instanceof Boom)
-                    ? lastDisconnect.error.output?.statusCode
-                    : lastDisconnect?.error?.output?.statusCode;
+                const erro = lastDisconnect?.error;
+                const statusCode = (erro instanceof Boom)
+                    ? erro.output?.statusCode
+                    : (erro?.output?.statusCode ?? erro?.output?.payload?.statusCode ?? erro?.statusCode);
 
-                console.warn('🔌 Bot desconectado. statusCode:', statusCode);
-                // Mantém 'reiniciando' durante reset remoto; um novo evento qr sobrescreve para 'qr_code'
-                if (statusConexao !== 'reiniciando') {
-                    statusConexao = 'desconectado';
-                    ultimoQrCodeDataUrl = null;
-                    gravarStatusWP('desconectado');
-                    gravarQRAtual(null);
-                }
+                const motivo = nomeStatusBaileys(statusCode);
+                const detalhe = erro?.message || 'sem mensagem';
+                console.warn(`🔌 Bot desconectado. Motivo: ${motivo} | statusCode: ${statusCode ?? 'n/d'} | detalhe: ${detalhe}`);
 
-                // Códigos que NÃO devem reconectar (evita loop infinito do 440)
-                const naoReconectar = [
-                    DisconnectReason.loggedOut,           // 401
-                    DisconnectReason.connectionReplaced,  // 440 — outra sessão tomou o lugar
-                    DisconnectReason.forbidden,           // 403
-                    DisconnectReason.multideviceMismatch, // 411
-                    DisconnectReason.badSession           // 500
-                ];
-
-                if (naoReconectar.includes(statusCode)) {
-                    if (statusCode === DisconnectReason.connectionReplaced) {
-                        console.error('🚫 Erro 440 (Connection Replaced): outra instância tomou a sessão.');
-                        console.error('💡 Pare processos duplicados: pm2 stop bot-alho && pm2 delete bot-alho');
-                        console.error('💡 Se persistir: rm -rf auth_info_baileys && reinicie para novo QR.');
-                    } else if (statusCode === DisconnectReason.badSession) {
-                        console.error('🚫 Sessão corrompida (badSession). Apague auth_info_baileys e escaneie o QR de novo.');
-                    } else if (statusCode === DisconnectReason.loggedOut) {
-                        console.error('🔒 Sessão encerrada (logged out). Apague auth_info_baileys e reinicie para novo QR.');
-                    } else {
-                        console.error(`🔒 Desconexão permanente (código ${statusCode}). Sem reconexão automática.`);
-                    }
+                if (encerramentoSolicitado) {
+                    console.warn('🔌 Encerramento do processo em andamento. Sessão mantida, sem reconexão.');
                     return;
                 }
 
-                // Reconexão controlada — apenas uma tentativa agendada por vez
-                if (reconexaoAgendada) clearTimeout(reconexaoAgendada);
-                console.warn('🔄 Tentando reconectar em 5 segundos...');
-                reconexaoAgendada = setTimeout(() => {
-                    reconexaoAgendada = null;
-                    gravarStatusWP('iniciando');
-                    iniciarBot().catch(err => {
-                        console.error('❌ Falha ao reconectar:', err.message);
-                        gravarStatusWP('desconectado');
-                    });
-                }, 5000);
+                // Reset remoto já vai recriar o socket (ou encerrar o processo, se limpou a sessão)
+                if (statusConexao === 'reiniciando') {
+                    console.warn('🔌 Desconexão durante reset remoto. A rotina de reset assume a reconexão.');
+                    return;
+                }
+
+                statusConexao = 'desconectado';
+                ultimoQrCodeDataUrl = null;
+                gravarStatusWP('desconectado');
+                gravarQRAtual(null);
+
+                // 401 = logout definitivo. Só nesse caso a sessão é inválida e precisa de QR novo.
+                if (statusCode === DisconnectReason.loggedOut) {
+                    console.error('🔒 Sessão encerrada (loggedOut / 401). Limpando a pasta de auth e gerando um novo QR.');
+                    try {
+                        await fecharSocketAnterior();
+                    } catch (_) {
+                        // socket já pode estar morto
+                    }
+                    try {
+                        fs.rmSync(authFolder, { recursive: true, force: true });
+                        console.log('🧹 Sessão Baileys apagada:', authFolder);
+                    } catch (errLimpeza) {
+                        console.warn('⚠️ Falha ao apagar sessão:', errLimpeza.message);
+                    }
+                    limparPastasSessaoBaileys();
+
+                    tentativasReconexao = 0;
+                    statusConexao = 'qr_code';
+                    ultimoQrCodeDataUrl = null;
+                    gravarStatusWP('qr_code');
+                    gravarQRAtual(null);
+
+                    agendarReconexao(3000, 'logout 401 — novo QR no painel, sem limpeza manual');
+                    return;
+                }
+
+                if (statusCode === DisconnectReason.connectionReplaced) {
+                    console.error('🚫 statusCode 440 (connectionReplaced). Sessão preservada; reconectando com backoff.');
+                } else if (statusCode === DisconnectReason.restartRequired) {
+                    console.warn('♻️ statusCode 515 (restartRequired). WhatsApp pediu restart; sessão preservada.');
+                } else if (statusCode === DisconnectReason.badSession) {
+                    console.warn('⚠️ statusCode 500 (badSession). Sessão preservada; reconectando com backoff.');
+                }
+
+                const atraso = atrasoReconexaoProgressivo();
+                agendarReconexao(
+                    atraso,
+                    `sessão preservada | tentativa ${tentativasReconexao} | ${motivo} (${statusCode ?? 'n/d'})`
+                );
             }
         });
 
@@ -672,7 +762,7 @@ iniciarBot().catch(err => {
     console.error('===================================================');
     console.error('  💡 SOLUÇÃO: Apague a sessão Baileys e reinicie');
     console.error('===================================================');
-    console.error('  rm -rf auth_info_baileys');
+    console.error(`  rm -rf ${authFolder}`);
     console.error('  node index.js');
     console.error('===================================================');
     gravarStatusWP('desconectado');
@@ -2078,6 +2168,11 @@ const desligarComAviso = async (sinal) => {
     shutdownEmAndamento = true;
 
     console.log(`\n🔴 Sinal ${sinal} recebido. Avisando via Telegram...`);
+    encerramentoSolicitado = true;
+    if (reconexaoAgendada) {
+        clearTimeout(reconexaoAgendada);
+        reconexaoAgendada = null;
+    }
 
     try {
         await enviarTelegram('🔴 *Menino do Alho:* Servidor desligado pelo Painel de Controlo.');
@@ -2087,10 +2182,7 @@ const desligarComAviso = async (sinal) => {
     }
 
     try {
-        if (sock) {
-            sock.end(undefined);
-            sock = null;
-        }
+        await fecharSocketAnterior();
         gravarStatusWP('desconectado');
     } catch {}
 
@@ -2137,7 +2229,9 @@ function lerBodyJson(req) {
 
 function limparPastasSessaoBaileys() {
     const pastas = new Set([
+        authFolder,
         PASTA_AUTH_BAILEYS,
+        path.join(baseDataDir, 'auth_info_baileys'),
         path.join(process.env.DATA_DIR || '/data', 'auth_info_baileys'),
         path.join(__dirname, 'auth_info_baileys')
     ]);
